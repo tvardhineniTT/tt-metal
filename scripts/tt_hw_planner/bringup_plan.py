@@ -478,12 +478,21 @@ def build_bringup_plan(
         except Exception:
             sibling_cfg = {}
 
+    # Reference-loader lookup for non-transformers checkpoints must target the
+    # NEW model's demo dir (model-local `tests/pcc/_reference_loader.py`), not the
+    # sibling template's dir. This only matters when AutoModel fails to construct
+    # the model, in which case the loader is inherently model-specific.
+    from .scaffold_demo_folder import _slug as _demo_slug
+
+    _new_tail = new_model_id.split("/")[-1]
+    _discovery_demo_dir = repo_root / Path(backend.demo_path).parent / _demo_slug(_new_tail)
+
     use_module_tree = bool(getattr(backend, "use_module_tree", False))
     if use_module_tree:
         comps = _extract_components_from_module_tree(
             new_model_id=new_model_id,
             new_model_type=new_model_type,
-            demo_dir=repo_root / backend.demo_path,
+            demo_dir=_discovery_demo_dir,
         )
     elif backend.category in {"CNN", "Image", "Video"}:
         comps = _extract_components_vision(
@@ -507,7 +516,7 @@ def build_bringup_plan(
             supplemental = _extract_components_from_module_tree(
                 new_model_id=new_model_id,
                 new_model_type=new_model_type,
-                demo_dir=repo_root / backend.demo_path,
+                demo_dir=_discovery_demo_dir,
             )
             primary_names = {c.name for c in comps}
             primary_classes = {c.class_name for c in comps if c.class_name}
