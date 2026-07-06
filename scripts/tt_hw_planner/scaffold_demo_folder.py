@@ -12,6 +12,12 @@ from .family_backends import FamilyBackend
 
 _EXCLUDE_DIR_NAMES = {"__pycache__", ".pytest_cache", "build", "dist", ".cache"}
 _EXCLUDE_FILE_SUFFIXES = {".pyc", ".pyo", ".so", ".o", ".a"}
+# Model-specific files that must NEVER be templated from a sibling: the reference
+# loader constructs a SPECIFIC model's nn.Module (e.g. XTTS via the `TTS` package),
+# so inheriting it into an unrelated new model both clobbers the new model's own
+# loader and points capture/PCC at the wrong architecture. The new model supplies
+# its own (committed) `_reference_loader.py`, or the resolver writes one.
+_EXCLUDE_FILE_NAMES = {"_reference_loader.py"}
 _TEXT_SUFFIXES = {
     ".py",
     ".md",
@@ -217,6 +223,8 @@ def _should_skip_dir(path: Path) -> bool:
 
 def _should_skip_file(path: Path) -> bool:
     if path.suffix.lower() in _EXCLUDE_FILE_SUFFIXES:
+        return True
+    if path.name in _EXCLUDE_FILE_NAMES:
         return True
     return False
 
