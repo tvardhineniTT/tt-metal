@@ -326,6 +326,24 @@ def _print_gated_or_auth_guidance(model_id: str, kind: str) -> None:
     print(f"  {sep}")
 
 
+def _loader_resolver_available(model_id: str) -> bool:
+    try:
+        from . import reference_loader_resolver as _rlr
+    except Exception:
+        return False
+    try:
+        if _rlr.is_enabled():
+            return True
+        dd = _find_demo_dir_safe(model_id)
+        return bool(dd and _rlr.has_loader(dd))
+    except Exception:
+        return False
+
+
+def _auto_enable_loader_resolver() -> None:
+    os.environ["TT_HW_PLANNER_LOADER_RESOLVER"] = "1"
+
+
 def _preflight_load_with_autofix(model_id: str, *, allow_fix: bool) -> bool:
     ok, msg = _can_load_with_transformers(model_id)
     if ok:
@@ -337,30 +355,6 @@ def _preflight_load_with_autofix(model_id: str, *, allow_fix: bool) -> bool:
         print(f"    {line}")
 
     kind = _classify_load_error(msg)
-
-    try:
-        from . import reference_loader_resolver as _rlr
-
-        _rfiles = _rlr._repo_files(model_id)
-        _hf_native = any(
-            f
-            in (
-                "model.safetensors",
-                "model.safetensors.index.json",
-                "pytorch_model.bin",
-                "pytorch_model.bin.index.json",
-            )
-            for f in _rfiles
-        )
-        if _rfiles and not _hf_native:
-            print(
-                "  non-transformers checkpoint (repo ships no HF-format weights) — proceeding past\n"
-                "  pre-flight; the reference-loader resolver auto-arms at capture and writes a loader."
-            )
-            return True
-    except Exception:
-        pass
-
     if kind in {"gated", "auth", "missing"}:
         _print_gated_or_auth_guidance(model_id, kind)
         return False
@@ -372,19 +366,34 @@ def _preflight_load_with_autofix(model_id: str, *, allow_fix: bool) -> bool:
             "  torchvision`). Upgrading transformers will not help."
         )
         return False
-    if kind == "unknown":
-        print(
-            "  Could not classify this load failure. Likely causes:\n"
-            "    * Network timeout reaching huggingface.co\n"
-            "    * `trust_remote_code` repo with a broken custom file\n"
-            "    * Disk full / OOM during config download\n"
-            "    * Optional dep that wasn't a clean ImportError\n"
-            "  Not auto-upgrading transformers because there's no\n"
-            "  evidence that's the cause. Re-run with the error above\n"
-            '  fixed manually, OR `pip install -U "' + _TRANSFORMERS_PIN + '"`\n'
-            "  by hand if you suspect a version mismatch."
+    _non_hf_native = False
+    try:
+        from . import reference_loader_resolver as _rlr
+
+        _rfiles = _rlr._repo_files(model_id)
+        _non_hf_native = bool(_rfiles) and not any(
+            f
+            in (
+                "model.safetensors",
+                "model.safetensors.index.json",
+                "pytorch_model.bin",
+                "pytorch_model.bin.index.json",
+            )
+            for f in _rfiles
         )
-        return False
+    except Exception:
+        _non_hf_native = False
+    if _non_hf_native or kind in {"unknown", "version"} or _loader_resolver_available(model_id):
+        _auto_enable_loader_resolver()
+        print(
+            "  transformers cannot load this architecture here (no model_type/auto_map, an\n"
+            "  unrecognized architecture, or a non-transformers checkpoint). Auto-enabling the\n"
+            "  reference-loader path: discovery/scaffold/capture build the module tree via the\n"
+            "  model's own package or trust_remote_code code plus a synthesized\n"
+            "  tests/pcc/_reference_loader.py, and every per-component PCC test imports it.\n"
+            "  No flag needed. Correctness stays PCC-gated."
+        )
+        return True
 
     if not allow_fix:
         print("  --no-env-fix: skipping the automatic upgrade.\n" f'  Manual fix: pip install -U "{_TRANSFORMERS_PIN}"')
@@ -8230,6 +8239,31 @@ def _cmd_up_isolated(args) -> int:
 
 
 def _cmd_up_core(args) -> int:
+    from ._cli_helpers.bringup_cc import _emit_stop_summary, _reset_summary
+
+    _reset_summary()
+    model_id = getattr(args, "model_id", "") or ""
+    stop_reason = "bring-up ended"
+    try:
+        rc = _cmd_up_core_impl(args)
+        stop_reason = {
+            0: "bring-up completed (gate can_stop)",
+            1: "bring-up incomplete — components still not graduated (budget/attempts capped)",
+            2: "pre-flight/setup failed — model could not be loaded, scaffolded, or prepared",
+        }.get(rc, f"ended with rc={rc}")
+        return rc
+    except Exception as exc:
+        stop_reason = f"aborted by exception: {type(exc).__name__}: {exc}"
+        raise
+    finally:
+        if model_id:
+            try:
+                _emit_stop_summary(model_id, stop_reason)
+            except Exception:
+                pass
+
+
+def _cmd_up_core_impl(args) -> int:
     MODEL = args.model_id
     BOX = args.box
     sep = "=" * 78

@@ -22,6 +22,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+_REPORT_EMITTED = False
+
+
+def reset_run_report() -> None:
+    """Clear the emit-once guard at the start of a bring-up run."""
+    global _REPORT_EMITTED
+    _REPORT_EMITTED = False
+
 
 def emit_run_report(
     model_id: str,
@@ -31,21 +39,38 @@ def emit_run_report(
     iterations_run: Optional[int] = None,
     demo_emit_status: Optional[str] = None,
     demo_pytest_status: Optional[str] = None,
+    stop_reason: str = "",
+    echo_terminal: bool = True,
 ) -> Optional[Path]:
-    """Write ``<demo_dir>/RUN_REPORT.md`` summarizing the run.
+    """Write ``<demo_dir>/RUN_REPORT.md`` summarizing the run, and (when
+    ``echo_terminal``) print a concise version to the terminal.
+
+    This is the SINGLE end-of-run report for auto-up/up/promote — module
+    placement + per-module pytest + why-not-graduated + reproduce commands
+    (the markdown file) plus, on the terminal, the stop reason, any BLOCKER
+    (what to install), and the NEXT STEPS (promote / emit-e2e).
 
     Returns the path written, or ``None`` if write failed (failure is
-    non-fatal — never propagates).
+    non-fatal — never propagates). Emit-once per run: a second call in the
+    same run is a no-op (so run_bringup_cc, the up/promote wrappers, and the
+    fsm loop can all call it without producing duplicate reports).
     """
+    global _REPORT_EMITTED
+    if _REPORT_EMITTED:
+        return None
     try:
-        return _emit_run_report_impl(
+        _p = _emit_run_report_impl(
             model_id,
             demo_dir,
             converged=converged,
             iterations_run=iterations_run,
             demo_emit_status=demo_emit_status,
             demo_pytest_status=demo_pytest_status,
+            stop_reason=stop_reason,
+            echo_terminal=echo_terminal,
         )
+        _REPORT_EMITTED = True
+        return _p
     except Exception as exc:
         import sys
 
@@ -61,6 +86,8 @@ def _emit_run_report_impl(
     iterations_run: Optional[int],
     demo_emit_status: Optional[str],
     demo_pytest_status: Optional[str],
+    stop_reason: str = "",
+    echo_terminal: bool = True,
 ) -> Path:
     from .final_categorization import build_final_categorization
     from .overlay_manager import load_persistent_skips
@@ -83,11 +110,87 @@ def _emit_run_report_impl(
         lines.append(f"**Did not converge** after {iterations_run or '?'} iteration(s).")
     else:
         lines.append("Run state: report generated outside the auto-iterate loop.")
+    if stop_reason:
+        lines.append(f"- Run ended: {stop_reason}")
     if demo_emit_status:
         lines.append(f"- Demo emission: `{demo_emit_status}`")
     if demo_pytest_status:
         lines.append(f"- Demo pytest:   `{demo_pytest_status}`")
+    blocker_text = ""
+    try:
+        blocker_text = (demo_dir / ".loader_blocker.txt").read_text().strip()
+    except Exception:
+        blocker_text = ""
+    if blocker_text:
+        lines.append("")
+        lines.append("### Blocker — what to install / do")
+        lines.append("")
+        for bl in blocker_text.splitlines():
+            lines.append(f"  {bl}")
     lines.append("")
+
+    # --- Backend & template match --------------------------------------------
+    # Same four items the terminal prints in Step 1 (`cli.py::pick_backend_with_quality`
+    # + `_emit_backend_match_line`) — hoisted here so RUN_REPORT.md doesn't need the
+    # (ephemeral) full log to answer "what backend did the tool pick, and how good was
+    # the match". Pure read-side: reads bringup_status.json (already on disk from
+    # scaffold time). Best-effort: any parse failure just skips the section, never
+    # blocks the rest of the report.
+    _backend_lines: List[str] = []
+    try:
+        _bs_path = demo_dir / "bringup_status.json"
+        if _bs_path.is_file():
+            _bs = json.loads(_bs_path.read_text())
+            _be = _bs.get("backend") or {}
+            _new_mt = _bs.get("new_model_type")
+            _sib_hf = _bs.get("sibling_hf_id")
+            _sib_mt = _bs.get("sibling_model_type")
+            _be_name = _be.get("name")
+            _be_path = _be.get("demo_path")
+            # Derive match quality from what we know (model_type equality is the
+            # single strongest signal `pick_backend_with_quality` uses; distinct
+            # model_types => sibling-template fallback, i.e. CATEGORY-DEFAULT).
+            _quality: Optional[str] = None
+            if _new_mt and _sib_mt:
+                if _new_mt == _sib_mt:
+                    _quality = "EXACT (model_type match)"
+                else:
+                    _quality = "TEMPLATE-FALLBACK (model_type mismatch — closest sibling by category)"
+            if _be_name or _new_mt or _sib_hf:
+                _backend_lines.append("## Backend & template match")
+                _backend_lines.append("")
+                if _be_name:
+                    _tail = f"  ({_quality})" if _quality else ""
+                    _backend_lines.append(f"- **Backend picked:** `{_be_name}`{_tail}")
+                if _be_path:
+                    _backend_lines.append(f"- **Closest template:** `{_be_path}`")
+                if _new_mt:
+                    _backend_lines.append(f"- **Target model_type:** `{_new_mt}`")
+                if _sib_hf or _sib_mt:
+                    _sib_tail = f" (model_type=`{_sib_mt}`)" if _sib_mt else ""
+                    _backend_lines.append(f"- **Sibling / template base:** `{_sib_hf or '?'}`{_sib_tail}")
+    except Exception:
+        _backend_lines = []
+    # Optional: cheaper alternatives from a persisted meta-plan verdict, if the
+    # meta-planner ran and wrote its JSON (`.meta_plan_verdict.json`). Silent if
+    # not present — meta-plan is opt-in and doesn't run in every bring-up.
+    try:
+        _mp_path = demo_dir / ".meta_plan_verdict.json"
+        if _mp_path.is_file():
+            _mp = json.loads(_mp_path.read_text())
+            _alts = [str(a).strip() for a in (_mp.get("cheaper_alternatives") or []) if str(a).strip()]
+            if _alts:
+                if not _backend_lines:
+                    _backend_lines.append("## Backend & template match")
+                    _backend_lines.append("")
+                _backend_lines.append(
+                    f"- **Cheaper alternatives (meta-plan):** " + ", ".join(f"`{a}`" for a in _alts[:4])
+                )
+    except Exception:
+        pass
+    if _backend_lines:
+        lines.extend(_backend_lines)
+        lines.append("")
 
     lines.append("## Placement summary")
     lines.append("")
@@ -137,12 +240,12 @@ def _emit_run_report_impl(
     lines.append("")
 
     # --- Reproduce: exact commands to re-run every reported result ---
-    _demo_files = [
-        p for p in sorted((demo_dir / "demo").glob("*.py")) if p.name != "__init__.py"
-    ] if (demo_dir / "demo").is_dir() else []
-    _e2e_files = (
-        sorted((demo_dir / "tests" / "e2e").glob("test_*.py")) if (demo_dir / "tests" / "e2e").is_dir() else []
+    _demo_files = (
+        [p for p in sorted((demo_dir / "demo").glob("*.py")) if p.name != "__init__.py"]
+        if (demo_dir / "demo").is_dir()
+        else []
     )
+    _e2e_files = sorted((demo_dir / "tests" / "e2e").glob("test_*.py")) if (demo_dir / "tests" / "e2e").is_dir() else []
     lines.append("## Reproduce")
     lines.append("")
     lines.append("Run from the repo root. Per-component PCC (on device):")
@@ -199,8 +302,42 @@ def _emit_run_report_impl(
             f"- **{tool_bugs} TOOL_BUG entry** — fix the scaffolder, then run "
             f"`overlay-clear-skips --category TOOL_BUG {model_id}`"
         )
+    _ungraduated = len(cat_report.kernel_missing) + len(cat_report.pending)
+    if _ungraduated:
+        lines.append(
+            f"- **{_ungraduated} component(s) not graduated** — resume where it left off (already-graduated "
+            f"components are kept):"
+        )
+        lines.append(f"  - `python -m scripts.tt_hw_planner promote {model_id} --box <BOX> --mesh <MESH>`")
+    elif cat_report.on_device:
+        lines.append("- **All components graduated** — wire the end-to-end pipeline:")
+        lines.append(f"  - `python -m scripts.tt_hw_planner emit-e2e {model_id}`")
     lines.append("")
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines))
+
+    if echo_terminal:
+        bar = "=" * 78
+        print("\n" + bar)
+        print(f"  BRING-UP REPORT — {model_id}")
+        if stop_reason:
+            print(f"  RUN ENDED: {stop_reason}")
+        print(
+            f"  on device: {len(cat_report.on_device)}   kernel-missing: {len(cat_report.kernel_missing)}   "
+            f"pending: {len(cat_report.pending)}"
+        )
+        if blocker_text:
+            print("  " + "-" * 74)
+            for bl in blocker_text.splitlines():
+                print(f"  {bl}")
+            print("  " + "-" * 74)
+        if _ungraduated:
+            print(f"  NEXT STEP: resume the {_ungraduated} not-graduated component(s):")
+            print(f"    python -m scripts.tt_hw_planner promote {model_id} --box <BOX> --mesh <MESH>")
+        elif cat_report.on_device:
+            print("  NEXT STEP: wire the pipeline:")
+            print(f"    python -m scripts.tt_hw_planner emit-e2e {model_id}")
+        print(f"  full report + per-module pytest → {report_path}")
+        print(bar)
     return report_path

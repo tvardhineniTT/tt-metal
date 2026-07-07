@@ -16,6 +16,62 @@ import sys
 from pathlib import Path
 from typing import List
 
+_SUMMARY_EMITTED = False
+
+
+def _reset_summary() -> None:
+    global _SUMMARY_EMITTED
+    _SUMMARY_EMITTED = False
+    try:
+        from ..run_report import reset_run_report
+
+        reset_run_report()
+    except Exception:
+        pass
+
+
+def _mark_summary_emitted() -> None:
+    global _SUMMARY_EMITTED
+    _SUMMARY_EMITTED = True
+
+
+def _emit_stop_summary(model_id: str, stop_reason: str = "", converged=None) -> None:
+    global _SUMMARY_EMITTED
+    if _SUMMARY_EMITTED:
+        return
+    try:
+        from ..bringup_loop import find_demo_dir
+
+        demo_dir = find_demo_dir(model_id)
+    except Exception:
+        demo_dir = None
+    if demo_dir is None:
+        try:
+            from ..discovery import BRINGUP_ROOT
+            from ..scaffold_demo_folder import _slug
+
+            cand = BRINGUP_ROOT() / "models" / "demos" / _slug(model_id.split("/")[-1])
+            demo_dir = cand if cand.exists() else None
+        except Exception:
+            demo_dir = None
+    if demo_dir is None:
+        bar = "=" * 78
+        print("\n" + bar)
+        print(f"  BRING-UP REPORT — {model_id}")
+        if stop_reason:
+            print(f"  RUN ENDED: {stop_reason}")
+        print("  (stopped before a demo folder was scaffolded — no components enumerated yet)")
+        print(bar)
+        _SUMMARY_EMITTED = True
+        return
+    try:
+        from ..run_report import emit_run_report
+
+        emit_run_report(model_id, demo_dir, converged=converged, stop_reason=stop_reason)
+    except Exception as exc:
+        print(f"  [run-report] skipped: {type(exc).__name__}: {exc}")
+    _SUMMARY_EMITTED = True
+
 
 def _restore_orphaned_stale_tests(model_id: str, demo_dir: Path) -> int:
     try:
@@ -338,7 +394,7 @@ def run_bringup_cc(
         print(f"  [loader-resolver] pre-flight skipped: {type(_pf_exc).__name__}: {_pf_exc}")
     prompt = _bringup_cc_prompt(model_id, Path(demo_dir), pcc)
     sep = "=" * 78
-    _seen = {"grad": set(), "shard": set()}
+    _seen = {"grad": set(), "shard": set(), "comps": set(), "decomposed": set(), "decomp_ever": set(), "total": 0}
 
     def _banner(title):
         print()
@@ -346,14 +402,58 @@ def run_bringup_cc(
         print(f"  {title}")
         print(sep)
 
+    def _read_components():
+        try:
+            data = json.loads((Path(demo_dir) / "bringup_status.json").read_text())
+            return {
+                str(c.get("name", "")).strip() for c in (data.get("components") or []) if str(c.get("name", "")).strip()
+            }
+        except Exception:
+            return set()
+
+    def _read_decomposed():
+        try:
+            return set(json.loads(Path(state_path).read_text()).get("decomposed") or [])
+        except Exception:
+            return set()
+
+    def _prog_row(event, module, gn, total):
+        import time as _t
+
+        _seen.setdefault("t0", _t.monotonic())
+        el = int(_t.monotonic() - _seen["t0"])
+        mmss = f"{el // 60:02d}:{el % 60:02d}"
+        mod = module if len(module) <= 50 else module[:49] + "…"
+        left = max(total - gn, 0)
+        if not _seen.get("hdr"):
+            print(f"  | {'time':<5} | {'event':<13} | {'module':<50} | {'graduated':<9} | {'left':<4} |")
+            print(f"  |{'-'*7}|{'-'*15}|{'-'*52}|{'-'*11}|{'-'*6}|")
+            _seen["hdr"] = True
+        print(f"  | {mmss:<5} | {event:<13} | {mod:<50} | {f'{gn}/{total}':<9} | {left:<4} |")
+
     def _announce_graduations(st):
         cur_g = set(st.get("graduated") or [])
         cur_s = set(st.get("shard_graduated") or [])
+        comps = _read_components()
+        total = len(comps) if comps else max(_seen["total"], len(cur_g))
+        decomp = _read_decomposed()
+
+        # DECOMPOSITION: a parent newly entered the decomposed set (children spawned -> total grew)
+        for parent in sorted(decomp - _seen["decomposed"]):
+            children = sorted(c for c in (comps - _seen["comps"]) if c != parent)
+            k = len(children) if children else max(total - _seen["total"], 0)
+            _prog_row("⊕ DECOMPOSED", f"{parent} → {k} children", len(cur_g), total)
+
+        # GRADUATIONS (running count); a component that was decomposed and now graduates = RECOMPOSED parent
         for c in sorted(cur_g - _seen["grad"]):
-            print(f"  ✓ `{c}` GRADUATED to native TTNN (PCC-verified)")
+            recomposed = c in (decomp | _seen["decomp_ever"])
+            _prog_row("↻ RECOMPOSED" if recomposed else "✓ GRADUATED", c, len(cur_g), total)
         for c in sorted(cur_s - _seen["shard"]):
-            print(f"  ✓ `{c}` SHARD-GRADUATED on the mesh (gathered-PCC)")
+            _prog_row("✓ SHARD-GRAD", c, len(cur_g), total)
+
         _seen["grad"], _seen["shard"] = cur_g, cur_s
+        _seen["comps"], _seen["decomposed"], _seen["total"] = comps, decomp, total
+        _seen["decomp_ever"] |= decomp
 
     def _pre_round(round_no, st):
         _announce_graduations(st)
@@ -388,6 +488,7 @@ def run_bringup_cc(
         claude_bin=agent_bin,
         pre_round=_pre_round,
         on_round=_on_round,
+        on_heartbeat=_announce_graduations,
     )
     final = gate_fn()
     _announce_graduations(final)
@@ -407,4 +508,30 @@ def run_bringup_cc(
     except Exception:
         pass
     print(sep)
+    _grad_list = final.get("graduated") or []
+    try:
+        _blocked = (Path(demo_dir) / ".loader_blocker.txt").is_file()
+    except Exception:
+        _blocked = False
+    if not _grad_list and _blocked:
+        _reason = (
+            "STOPPED — could not load/inspect the model (reference loader failed); "
+            "0 components enumerated. See BLOCKER below for the exact cause/fix."
+        )
+    elif not _grad_list:
+        _reason = (
+            "STOPPED — 0 components enumerated (discovery produced no module tree); "
+            "nothing to bring up. See BLOCKER / discovery messages above."
+        )
+    elif final.get("can_stop"):
+        _reason = "bring-up complete — gate can_stop (all components graduated or fell back)"
+    else:
+        _reason = "bring-up INCOMPLETE — gate wants more work (attempt/iteration budget capped)"
+    try:
+        from ..run_report import emit_run_report
+
+        emit_run_report(model_id, demo_dir, converged=bool(final.get("can_stop")), stop_reason=_reason)
+        _mark_summary_emitted()
+    except Exception as _tbl_exc:
+        print(f"  [run-report] skipped: {type(_tbl_exc).__name__}: {_tbl_exc}")
     return 0 if final.get("can_stop") else 1
