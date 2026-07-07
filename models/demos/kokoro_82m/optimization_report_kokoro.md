@@ -8,6 +8,45 @@ Tracy profile** of the pipeline. The **auto-tuner applied 0 kernel changes** bec
 blocked by two hard gates on this machine (details below). The baseline profile itself is a
 genuine, reproducible deliverable and identifies exactly where the time goes.
 
+## 2026-07-07 · Session 2 — auto-optimizer run from the persistent repo (PAUSED, resume tomorrow)
+Re-ran the `optimize` tool, this time correctly from the **persistent main repo**
+(`/home/ttdeploy/teja/tt-metal-tv`), not the ephemeral `/tmp` worktree. Key outcomes:
+
+- **Auth: solved with zero tool changes.** The engine runs on the user's `claude` CLI **login**
+  (`~/.claude/.credentials.json`) — `no ANTHROPIC_API_KEY in env — using claude login credentials`.
+  No API key and no code change needed. (A LiteLLM `.env.agent` was briefly trialed then fully
+  reverted at the user's request — `config.py` is back at HEAD, `.env.agent` deleted.)
+- **Ran in-place from `teja/tt-metal-tv`** (emitted demo → in-place). `startup_reset` was a **no-op**
+  (`clean (fbe239993)`): it only restores *uncommitted* model-dir changes to HEAD (scoped
+  `git checkout HEAD -- <model dir>`, never `reset --hard`, never touches other files). Everything
+  was already committed, so nothing was disturbed.
+- **Profiler self-heal (one-time rebuild).** The stock tt-metal device profiler crashes on mesh
+  captures via "orphan markers" (unpaired Tracy zone start/stop). The tool patched
+  `tt_metal/impl/profiler/profiler.cpp` and **recompiled `libtt_metal`** (~2–3 min; C++ fix must be
+  compiled in) so baseline capture doesn't crash. **This edited a TRACKED source file** — left in
+  place, uncommitted, with original saved at `profiler.cpp.perfauto_bak` (revert:
+  `git checkout -- tt_metal/impl/profiler/profiler.cpp`). One-time; future runs skip it.
+- **Reproducible baseline captured: device 621.748 ms** — matches Session-1's 621.85 ms and the
+  identical bucket split (eltwise 237.8 / datamove 221.9 incl. 109.3 ms layout-churn / matmul 152.8
+  / reduction 9.1 / host_overhead 139.8). Roofline floor 278.97 ms → Σgap 342.78 ms. (NB: this is
+  the *capped* perf test — `TT_PERF_LAYERS=2` + a tiny phoneme string — so host_overhead here is the
+  truncated-forward figure, not the full-utterance number.)
+- **Then it FAILED before the lever loop:** `discovery failed (before_loop produced no manifest)` →
+  `run failed`. So **0 optimization attempts happened** — this is a tooling/manifest bug, not a
+  hardware or auth problem. **TODO tomorrow: debug why `before_loop` emitted no discovery manifest**
+  (the baseline + discovery evidence were produced; the manifest handoff is what broke), then let the
+  SELECT→APPLY→PCC-gate→re-measure loop actually run against the layout-churn + grid/fidelity buckets.
+- **Resume command (persistent repo, claude login):**
+  ```bash
+  cd /home/ttdeploy/teja/tt-metal-tv
+  export PATH="$PATH:/home/ttdeploy/.tenstorrent-venv/bin"
+  export TT_MESH_GRAPH_DESC_PATH=/home/ttdeploy/teja/tt-metal-tv/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto
+  ./python_env/bin/python -m scripts.tt_hw_planner optimize hexgrad/Kokoro-82M \
+    --pcc-test models/demos/kokoro_82m/tests/e2e/test_e2e_tts.py::test_e2e_tts \
+    --engine cc --in-place --max-rounds 2 --metric device_ms --devices 0
+  # run log: /home/ttdeploy/kokoro_optimize_run.log ; run artifacts under models/experimental/perf_automation/runs/
+  ```
+
 ## Real baseline (Tracy, on device)
 - **Total device time: 621.85 ms** (median of 1; wall incl. compile/setup = 565.6 s).
 - **Full-model end-to-end: 2307 ms** (all 52 layers, prefill + 1 decode; `eager_wall`).

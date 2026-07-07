@@ -1,3 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Perf (Tracy) test for the 'main' TTNN pipeline of hexgrad/Kokoro-82M.
+
+Derived from the e2e PCC test (tests/e2e/test_e2e_tts.py): builds and runs the
+SAME on-device TTNN pipeline (tt/pipeline.py::build_pipeline + run_tts), but
+drops the torch/HF reference model forward and every PCC / spectrogram / duration
+correctness comparison. Perf only — we just assert the pipeline produced output.
+"""
+from __future__ import annotations
+
 import os
 import sys
 import time
@@ -21,21 +34,21 @@ if _PERF_TRACE:
     _DEV_PARAMS["num_command_queues"] = int(os.environ.get("TT_PERF_NUM_CQ", "2"))
 
 
-def _pcc_dir():
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pcc")
+def _load_reference_model():
+    # The reference model carries the trained weights that build_pipeline consumes to
+    # construct the on-device TTNN model. Load it EXACTLY as the PCC test does (this is
+    # the model-local reference loader under tests/pcc), but do NOT run its torch forward.
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pcc"))
+    from _reference_loader import load_reference_model
+
+    return load_reference_model("hexgrad/Kokoro-82M").float().eval()
 
 
 @pytest.mark.parametrize("device_params", [_DEV_PARAMS], indirect=True)
 def test_main_perf(device_params, device):
-    # 1) build the TTNN pipeline EXACTLY as the e2e demo/test does (on-device forward only;
-    #    the reference torch model here is used SOLELY to source the pipeline weights + inputs,
-    #    NOT for any PCC comparison, which is dropped for this perf-only run).
-    sys.path.insert(0, _pcc_dir())
-    from _reference_loader import load_reference_model
-
-    model = load_reference_model("hexgrad/Kokoro-82M").float().eval()
+    # 1) build the pipeline EXACTLY as the e2e/demo path does (minus the torch reference).
+    model = _load_reference_model()
     input_ids, ref_s = P.build_input(model)
-
     pipe = P.build_pipeline(device, model=model)
 
     # 2) drain the device profiler every PERF_FLUSH_EVERY ops. MODEL-AGNOSTIC: wrap EVERY ttnn
@@ -69,8 +82,8 @@ def test_main_perf(device_params, device):
 
     _fw0 = time.monotonic()
     try:
-        # single bounded end-to-end forward (no decode loop) — the on-device TTNN path only.
-        out, pred_dur = P.run_tts(pipe, input_ids, ref_s)
+        # Single bounded forward: run the shared TTNN pipeline once (no decode loop to cap).
+        out, _pred_dur = P.run_tts(pipe, input_ids, ref_s)
         try:
             ttnn.ReadDeviceProfiler(device)
         except Exception:

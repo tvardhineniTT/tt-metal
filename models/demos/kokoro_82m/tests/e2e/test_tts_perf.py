@@ -1,18 +1,8 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-#
-# SPDX-License-Identifier: Apache-2.0
-
-"""Perf test for the Kokoro-82M 'tts' TTNN pipeline.
-
-Builds + runs the SAME shared pipeline the demo (demo/demo_tts.py) drives —
-P.build_pipeline / P.run_tts — entirely IN-PROCESS so tracy can profile every
-device op. Perf only: no PCC / correctness assertions.
-"""
-from __future__ import annotations
-
 import os
 import sys
 import time
+
+import pytest
 
 import ttnn
 from models.demos.kokoro_82m.tt import pipeline as P
@@ -24,16 +14,7 @@ PERF_FLUSH_EVERY = int(os.environ.get("TT_PERF_FLUSH_EVERY", "32"))
 # is set in-process here so ONLY the perf run is capped (the correctness/e2e gate runs the full model).
 os.environ.setdefault("TT_PERF_LAYERS", "2")
 
-# CAP THE INPUT SIZE SMALL: a short phoneme string keeps every profiled forward dispatch-dense but
-# fast. Do NOT use P.DEFAULT_PHONEMES / any production max-seq string — under tracy a large forward
-# stalls host sync for minutes. Env-overridable, small default.
-PERF_PHONEMES = os.environ.get("TT_PERF_PHONEMES", "kˈOkəɹO")
-PERF_VOICE = os.environ.get("TT_PERF_VOICE", "af_heart")
-PERF_SPEED = float(os.environ.get("TT_PERF_SPEED", "1.0"))
-
 _PERF_TRACE = os.environ.get("TT_PERF_TRACE", "1") == "1"
-# The demo SELF-OPENS a single device via ttnn.open_device(device_id=0, l1_small_size=24576),
-# so the test self-opens the SAME way (no pytest device fixture) and closes it in a finally.
 _DEV_PARAMS = {"l1_small_size": 24576}
 if _PERF_TRACE:
     _DEV_PARAMS["trace_region_size"] = int(os.environ.get("TT_PERF_TRACE_REGION", "23887872"))
@@ -41,26 +22,26 @@ if _PERF_TRACE:
 
 
 def _load_reference_model():
-    # lift the demo's reference-model loader (tests/pcc/_reference_loader.py)
-    _pcc = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tests", "pcc")
-    if _pcc not in sys.path:
-        sys.path.insert(0, _pcc)
+    # lift the demo's reference-model bootstrap: tests/pcc/_reference_loader.load_reference_model
+    here = os.path.dirname(os.path.abspath(__file__))  # <root>/tests/e2e
+    root = os.path.dirname(os.path.dirname(here))  # <root>
+    sys.path.insert(0, os.path.join(root, "tests", "pcc"))
     from _reference_loader import load_reference_model
 
     return load_reference_model("hexgrad/Kokoro-82M").float().eval()
 
 
-def test_tts_perf():
+@pytest.mark.parametrize("device_params", [_DEV_PARAMS], indirect=True)
+def test_tts_perf(device_params, device):
+    # 1) build inputs EXACTLY as demo/demo_tts.py does (small default phoneme string -> small seq)
     model = _load_reference_model()
-    input_ids, ref_s = P.build_input(model, phonemes=PERF_PHONEMES, voice=PERF_VOICE)
+    input_ids, ref_s = P.build_input(model, phonemes=P.DEFAULT_PHONEMES, voice="af_heart")
 
-    device = ttnn.open_device(device_id=0, **_DEV_PARAMS)
-
-    # drain the device profiler every PERF_FLUSH_EVERY ops. MODEL-AGNOSTIC: wrap EVERY ttnn
-    # operation (type 'FastOperation') across ttnn + its op submodules, so the flush counter
-    # tracks TOTAL device dispatch for ANY op mix. A curated op list under-counts (sdpa/eltwise/
-    # transpose/reduction slip through) and the 12000-marker buffer overflows on some device,
-    # dropping ops -> non-reproducible device_ms. Wrapping by TYPE never misses an op.
+    # 2) drain the device profiler every PERF_FLUSH_EVERY ops. MODEL-AGNOSTIC: wrap EVERY ttnn
+    #    operation (type 'FastOperation') across ttnn + its op submodules, so the flush counter
+    #    tracks TOTAL device dispatch for ANY op mix. A curated op list under-counts (sdpa/eltwise/
+    #    transpose/reduction slip through) and the 12000-marker buffer overflows on some device,
+    #    dropping ops -> non-reproducible device_ms. Wrapping by TYPE never misses an op.
     counter = [0]
     _orig = []
 
@@ -70,7 +51,7 @@ def test_tts_perf():
             counter[0] += 1
             if PERF_FLUSH_EVERY and counter[0] % PERF_FLUSH_EVERY == 0:
                 try:
-                    ttnn.ReadDeviceProfiler(device)
+                    ttnn.ReadDeviceProfiler(device)  # 'device' = mesh_device on multi-chip
                 except Exception:
                     pass
             return r
@@ -88,10 +69,9 @@ def test_tts_perf():
     out = None
     _fw0 = time.monotonic()
     try:
-        # BOUNDED: run_tts is a single end-to-end forward (no autoregressive decode loop), so one
-        # forward over the small capped input is the representative dispatch-dense pass.
+        # run the ONE shared TTNN pipeline, bounded to a single TTS forward
         pipe = P.build_pipeline(device, model=model)
-        wav, pred_dur = P.run_tts(pipe, input_ids, ref_s, speed=PERF_SPEED)
+        wav, pred_dur = P.run_tts(pipe, input_ids, ref_s, speed=1.0)
         out = wav
         try:
             ttnn.ReadDeviceProfiler(device)
@@ -100,37 +80,24 @@ def test_tts_perf():
     finally:
         for _mod, _n, _f in _orig:
             setattr(_mod, _n, _f)
-        try:
-            ttnn.close_device(device)
-        except Exception:
-            pass
     print("FORWARD_WALL_MS=%.4f" % ((time.monotonic() - _fw0) * 1000.0))
     assert out is not None  # perf only — NO PCC
 
     if _PERF_TRACE:
-        dev = None
         try:
             from models.experimental.perf_automation.agent.perf_adapter import PipelineStageAdapter
             from models.experimental.perf_automation.agent.trace_replay import measure_adapter
 
-            dev = ttnn.open_device(device_id=0, **_DEV_PARAMS)
+            def _build_for_perf(dev):
+                from models.demos.kokoro_82m.tt.pipeline import build_pipeline  # lift the real import
 
-            def _build_for_perf(_d):
-                from models.demos.kokoro_82m.tt.pipeline import build_pipeline
-
-                return build_pipeline(_d, model=model)
+                return build_pipeline(dev, model=model)  # same build args the demo uses
 
             _prompt_ids = input_ids
             # Stage adapter profiles WHATEVER emit-e2e emitted: every PIPELINE_STAGES entry gets
             # traced (+2CQ where the stage stages its inputs). Falls back to the single decode
             # contract for pipelines that expose only decode_step.
             _adapter = PipelineStageAdapter(_build_for_perf, _prompt_ids, batch=1)
-            measure_adapter(_adapter, dev, mode="auto")
+            measure_adapter(_adapter, device, mode="auto")
         except Exception as _te:  # noqa: BLE001
             print("TRACE_REPLAY_SKIPPED=%r" % (_te,), flush=True)
-        finally:
-            if dev is not None:
-                try:
-                    ttnn.close_device(dev)
-                except Exception:
-                    pass
