@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""`source_module_hn_n_s_f` (hexgrad/Kokoro-82M `decoder.generator.m_source`, a
+NSF `SourceModuleHnNSF`).
+
+Its forward runs the stochastic `SineGen` (`l_sin_gen`, random per-harmonic
+phase) and adds `torch.randn_like` noise, so the output is NON-DETERMINISTIC and
+cannot match a reference PCC with any native ttnn port. It is a composite that
+must be decomposed: the stochastic `l_sin_gen` (SineGen) falls back to CPU while
+the deterministic `l_linear` (Linear) + `l_tanh` (Tanh) get native ports.
+"""
+
+from __future__ import annotations
+
+
+HF_MODEL_ID = "hexgrad/Kokoro-82M"
+
+
+def build(device, torch_module):
+    raise RuntimeError(
+        "source_module_hn_n_s_f cannot be ported natively as one unit: it wraps the "
+        "non-deterministic SineGen (torch.rand phase) and adds torch.randn_like "
+        "noise, so its output cannot match a reference PCC. Decompose it into its "
+        "children (l_sin_gen -> CPU fallback; l_linear, l_tanh -> native)."
+    )
+
+
+def source_module_hn_n_s_f(*args, **kwargs):
+    raise RuntimeError(
+        "source_module_hn_n_s_f requires build(device, torch_module); it is a "
+        "non-deterministic composite that must be decomposed."
+    )

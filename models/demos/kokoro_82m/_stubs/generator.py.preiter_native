@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""`generator` (hexgrad/Kokoro-82M `decoder.generator`, an ISTFTNet `Generator`).
+
+This is the ISTFTNet vocoder head. Its harmonic source (`SourceModuleHnNSF` ->
+`SineGen`) draws random phase noise (`torch.rand`) and additive noise
+(`torch.randn_like`) on every forward, so its output is NON-DETERMINISTIC — no
+native ttnn port can reproduce the reference's exact random draws, and a
+per-component PCC comparison is fundamentally ill-posed for this unit as a whole.
+
+It is therefore a composite that must be decomposed: its children
+(SourceModuleHnNSF/SineGen — stochastic, CPU-fallback; the upsampling
+ConvTranspose1d `ups`; the AdaINResBlock1 `noise_res`; the `resblocks`;
+`conv_post`; `CustomSTFT`) are the right granularity — the stochastic source
+falls back to CPU while the deterministic conv/resblock stages get native ports.
+"""
+
+from __future__ import annotations
+
+
+HF_MODEL_ID = "hexgrad/Kokoro-82M"
+
+
+def build(device, torch_module):
+    raise RuntimeError(
+        "generator cannot be ported natively as one unit: its SourceModuleHnNSF/"
+        "SineGen harmonic source is non-deterministic (torch.rand phase noise + "
+        "torch.randn_like additive noise on every forward), so its output cannot "
+        "match a reference PCC. Decompose the generator into its children "
+        "(m_source/sine_gen -> CPU fallback for the stochastic source; ups, "
+        "noise_res, resblocks, conv_post, stft -> native) and bring each up "
+        "individually."
+    )
+
+
+def generator(*args, **kwargs):
+    raise RuntimeError(
+        "generator requires build(device, torch_module); it is a composite that "
+        "must be decomposed (non-deterministic harmonic source)."
+    )

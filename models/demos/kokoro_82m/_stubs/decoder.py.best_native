@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native TTNN port of `decoder` (hexgrad/Kokoro-82M `decoder`, a StyleTTS2 /
+ISTFTNet `Decoder`).
+
+Reference torch forward:
+
+    F0 = F0_conv(F0_curve.unsqueeze(1)); N = N_conv(N.unsqueeze(1))
+    x  = cat([asr, F0, N], dim=1)
+    x  = encode(x, s)                      # AdainResBlk1d
+    asr_res = asr_res(asr)                 # Sequential(Conv1d 1x1)
+    for block in decode:                   # AdainResBlk1d blocks (last upsamples)
+        if res: x = cat([x, asr_res, F0, N], dim=1)
+        x = block(x, s)
+        if block.upsample_type != 'none': res = False
+    x = generator(x, s, F0_curve)          # ISTFTNet Generator (vocoder)
+    return x
+
+This is a large composite whose `generator` subtree (SourceModuleHnNSF, sine
+gen, upsampling resblocks, CustomSTFT inverse) is itself a family of separate
+bring-up components. This port composes the decoder from its children's native
+ttnn ports; it requires the `generator` child to have a graduated native port
+(`.last_good_native`). Until the generator subtree is brought up, the decoder
+cannot be composed natively and must be decomposed (its children are already
+tracked as their own components).
+"""
+
+from __future__ import annotations
+
+import os
+
+import ttnn
+
+_DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+
+HF_MODEL_ID = "hexgrad/Kokoro-82M"
+
+
+def _generator_native_available():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.isfile(os.path.join(here, "generator.py.last_good_native"))
+
+
+def build(device, torch_module):
+    """Compose the decoder from its children's native ttnn ports."""
+    # The decoder is a top-level composite: its `generator` child is the
+    # ISTFTNet vocoder, a whole subtree (SourceModuleHnNSF / sine gen /
+    # upsampling resblocks / CustomSTFT) tracked as separate bring-up
+    # components. A native decoder can only be composed once that subtree has a
+    # graduated native port. It is not yet available, so the decoder cannot be
+    # ported as one unit here and should be decomposed into its children.
+    if not _generator_native_available():
+        raise RuntimeError(
+            "decoder cannot be composed natively yet: its `generator` subtree "
+            "(SourceModuleHnNSF/sine_gen/upsampling resblocks/CustomSTFT) has no "
+            "graduated native ttnn port. Decompose the decoder into its children "
+            "(generator, encode/decode AdainResBlk1d blocks, F0/N convs, asr_res) "
+            "and bring each up individually."
+        )
+
+    raise RuntimeError("decoder native composition not implemented past generator dependency")
+
+
+def decoder(*args, **kwargs):
+    raise RuntimeError(
+        "decoder requires build(device, torch_module) to compose its children; "
+        "the bare callable has no parameters."
+    )

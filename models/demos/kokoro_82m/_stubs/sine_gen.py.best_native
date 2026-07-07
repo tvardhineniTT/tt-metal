@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""`sine_gen` (hexgrad/Kokoro-82M `decoder.generator.m_source.l_sin_gen`, a
+NSF `SineGen`).
+
+`SineGen.forward` draws a random per-harmonic initial phase (`torch.rand`) and
+additive Gaussian noise (`torch.randn_like`) on every call. The random initial
+phase shifts each harmonic sine independently, so the output waveform is
+NON-DETERMINISTIC and cannot be reproduced by any native ttnn implementation
+(different RNG stream) — a per-component PCC comparison is fundamentally
+ill-posed. This leaf op therefore belongs on CPU (mixed execution); it is not a
+numeric-precision issue that more iteration or a shape fix can resolve.
+"""
+
+from __future__ import annotations
+
+
+HF_MODEL_ID = "hexgrad/Kokoro-82M"
+
+
+def build(device, torch_module):
+    raise RuntimeError(
+        "sine_gen is non-deterministic (torch.rand initial phase + torch.randn_like "
+        "noise per forward); its output cannot match a reference PCC and there is no "
+        "native ttnn equivalent. This primitive leaf must fall back to CPU (mixed "
+        "execution) — not a shape/precision bug that iteration can fix."
+    )
+
+
+def sine_gen(*args, **kwargs):
+    raise RuntimeError(
+        "sine_gen requires build(device, torch_module); it is a non-deterministic "
+        "leaf that must fall back to CPU."
+    )
