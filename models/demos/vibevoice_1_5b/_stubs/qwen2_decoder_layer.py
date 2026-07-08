@@ -156,6 +156,7 @@ def build(device, torch_module):
         use_cache=False,
         kv_buf=None,
         cache_pos=None,
+        write_onehot=None,
         **kwargs,
     ):
         """GQA + RoPE + SwiGLU decoder layer.
@@ -202,6 +203,31 @@ def build(device, torch_module):
                 ttnn.fill_cache(k_cache, k, 0)
                 ttnn.fill_cache(v_cache, v, 0)
                 k_att, v_att, T_kv = k, v, T  # prefill still does local causal attention
+            elif write_onehot is not None:
+                # TRACEABLE decode write: no baked seq index. Write the token's K/V into the
+                # `write_onehot`-selected row via a pure-elementwise masked add (f32-exact), then
+                # copy back into the SAME persistent buffer in place. Because the position lives in
+                # the staged `write_onehot` tensor (not a Python int), one captured trace is valid at
+                # every decode position; the copy-in-place accumulates the cache across replays.
+                #   cache = cache*(1 - onehot) + k*onehot     (onehot: [B,1,C,1], k: [B,kv,1,head_dim])
+                inv = ttnn.add(ttnn.multiply(write_onehot, -1.0), 1.0)
+                ttnn.copy(
+                    ttnn.add(
+                        ttnn.multiply(k_cache, inv, memory_config=_DRAM),
+                        ttnn.multiply(k, write_onehot, memory_config=_DRAM),
+                        memory_config=_DRAM,
+                    ),
+                    k_cache,
+                )
+                ttnn.copy(
+                    ttnn.add(
+                        ttnn.multiply(v_cache, inv, memory_config=_DRAM),
+                        ttnn.multiply(v, write_onehot, memory_config=_DRAM),
+                        memory_config=_DRAM,
+                    ),
+                    v_cache,
+                )
+                k_att, v_att, T_kv = k_cache, v_cache, int(k_cache.shape[2])
             else:  # decode: append one token at cache_pos, attend over all C
                 ttnn.update_cache(k_cache, k, cache_pos)
                 ttnn.update_cache(v_cache, v, cache_pos)

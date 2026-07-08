@@ -618,3 +618,23 @@ pattern carries the per-step RoPE `cos/sin` and the attention mask into resident
 * **Phase 4** allocation-free audio accumulation (write each frame into a fixed waveform buffer).
 * **Phase 5** assemble the zero-alloc resident per-frame loop into `run()`; e2e PCC gate + RTF.
 * **Phase 6** 2CQ input staging on CQ1 overlapping CQ0 compute; final RTF + commit.
+
+### Phase 2 — traceable LM decode (DONE, PCC green)
+Added a `write_onehot` decode mode to `qwen2_decoder_layer` (one surgical change; every other op
+verbatim, defaults untouched → isolated harness unaffected): in decode it swaps `update_cache`
+(which bakes the seq index → not traceable) for the validated **f32 masked-add** write
+(`cache = cache*(1-onehot) + k*onehot`, then in-place `copy`). The write position is the staged
+`write_onehot` tensor, so ONE captured trace is valid at every decode position.
+
+Validated in isolation (`_vibevoice_logs/_trace_decode_probe.py`): capture the full 28-layer decode
+step ONCE, then replay it for 4 successive positions feeding the changing RoPE/mask/one-hot/embed
+through **resident buffers only** (`copy_host_to_device` + `execute_trace`, no device alloc in the
+loop). Result vs the committed eager `update_cache` decode:
+
+    step 0 (pos 32): PCC=0.999960   step 2 (pos 34): PCC=0.999933
+    step 1 (pos 33): PCC=0.999930   step 3 (pos 35): PCC=0.999929   -> PHASE2_TRACE_DECODE PASS
+
+No hang. This is the same replay-with-in-place-cache pattern that hung twice before — it now works
+because the loop does zero device allocation. The LM decode (the token-serial part of the frame)
+is trace-ready. Next: Phase 3 makes the post-LM compute chain (diffusion → vocode → semantic →
+connectors) resident + traced so the whole per-frame step replays with no allocation.
