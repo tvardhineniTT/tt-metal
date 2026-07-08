@@ -95,10 +95,10 @@ def build(device, torch_module):
         return ttnn.typecast(t, ttnn.float32) if t.get_dtype() != ttnn.float32 else t
 
     def _rms_norm(x, weight_row, eps):
-        sq = ttnn.mul(x, x, memory_config=_DRAM)
-        mean_sq = ttnn.mean(sq, dim=-1, keepdim=True)
-        denom = ttnn.rsqrt(ttnn.add(mean_sq, eps), memory_config=_DRAM)
-        return ttnn.mul(ttnn.mul(x, denom, memory_config=_DRAM), weight_row, memory_config=_DRAM)
+        # Native fused RMSNorm (single device op) replaces the manual
+        # mul+mean(reduce)+add+rsqrt+mul+mul chain -- removes the dispatch-bound
+        # ReduceDeviceOperation call entirely for this call site (GUIDELINES/02).
+        return ttnn.rms_norm(x, epsilon=eps, weight=weight_row, memory_config=_DRAM)
 
     def _linear(x, w, b):
         y = ttnn.matmul(x, w, compute_kernel_config=compute_config, memory_config=_DRAM)

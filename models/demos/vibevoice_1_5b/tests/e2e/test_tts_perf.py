@@ -1,0 +1,111 @@
+import os
+import time
+import pytest
+import torch
+
+import ttnn
+from models.demos.vibevoice_1_5b.tt import pipeline as P
+from models.demos.vibevoice_1_5b.tt._golden import reference as R
+
+OUTPUT_SR = 24000
+
+PERF_MAX_NEW_TOKENS = int(os.environ.get("TT_PERF_MAX_NEW_TOKENS", "4"))
+PERF_FLUSH_EVERY = int(os.environ.get("TT_PERF_FLUSH_EVERY", "32"))
+# perf-only depth cap: profile a few blocks so a deep model's marker stream (x mesh chips) does not
+# overflow / bloat the profiler; pipelines that read TT_PERF_LAYERS honor it, others ignore it. This
+# is set in-process here so ONLY the perf run is capped (the correctness/e2e gate runs the full model).
+os.environ.setdefault("TT_PERF_LAYERS", "2")
+
+_PERF_TRACE = os.environ.get("TT_PERF_TRACE", "1") == "1"
+_DEV_PARAMS = {"l1_small_size": 24576}
+if _PERF_TRACE:
+    _DEV_PARAMS["trace_region_size"] = int(os.environ.get("TT_PERF_TRACE_REGION", "23887872"))
+    _DEV_PARAMS["num_command_queues"] = int(os.environ.get("TT_PERF_NUM_CQ", "2"))
+
+# small, dispatch-dense perf shape -- NOT the model's production sizes.
+PERF_TEXT = os.environ.get("TT_PERF_TEXT", "Speaker 0: Hello there.")
+PERF_FRAMES = int(os.environ.get("TT_PERF_FRAMES", "3"))
+PERF_DDPM_STEPS = int(os.environ.get("TT_PERF_DDPM_STEPS", "2"))
+
+
+def test_tts_perf():
+    # 1) build the pipeline EXACTLY as demo/demo_tts.py does, but with small bounded shapes.
+    torch.manual_seed(0)
+    model = R.load_reference_model()
+    processor = R.build_processor()
+    inputs = dict(R.make_inputs(processor, PERF_TEXT, R.default_voice_sample()))
+    inputs["noises"] = R.make_noises(min(PERF_FRAMES + 2, PERF_MAX_NEW_TOKENS + 2), int(model.config.acoustic_vae_dim))
+
+    device = ttnn.open_device(device_id=0, **_DEV_PARAMS)
+
+    # 2) drain the device profiler every PERF_FLUSH_EVERY ops. MODEL-AGNOSTIC: wrap EVERY ttnn
+    #    operation (type 'FastOperation') across ttnn + its op submodules, so the flush counter
+    #    tracks TOTAL device dispatch for ANY op mix. A curated op list under-counts (sdpa/eltwise/
+    #    transpose/reduction slip through) and the 12000-marker buffer overflows on some device,
+    #    dropping ops -> non-reproducible device_ms. Wrapping by TYPE never misses an op.
+    counter = [0]
+    _orig = []
+
+    def _draining(fn):
+        def inner(*a, **k):
+            r = fn(*a, **k)
+            counter[0] += 1
+            if PERF_FLUSH_EVERY and counter[0] % PERF_FLUSH_EVERY == 0:
+                try:
+                    ttnn.ReadDeviceProfiler(device)
+                except Exception:
+                    pass
+            return r
+
+        return inner
+
+    _mods = [ttnn] + [getattr(ttnn, _m, None) for _m in ("transformer", "experimental")]
+    for _mod in [_m for _m in _mods if _m is not None]:
+        for _n in dir(_mod):
+            _op = getattr(_mod, _n, None)
+            if type(_op).__name__ == "FastOperation":  # every dispatched ttnn op, by type
+                _orig.append((_mod, _n, _op))
+                setattr(_mod, _n, _draining(_op))
+
+    _fw0 = time.monotonic()
+    try:
+        try:
+            out = P.run_tts(
+                device,
+                model,
+                processor,
+                inputs=inputs,
+                N=min(PERF_FRAMES, PERF_MAX_NEW_TOKENS),
+                S=PERF_DDPM_STEPS,
+                golden=None,
+            )
+            try:
+                ttnn.ReadDeviceProfiler(device)
+            except Exception:
+                pass
+        finally:
+            for _mod, _n, _f in _orig:
+                setattr(_mod, _n, _f)
+        print("FORWARD_WALL_MS=%.4f" % ((time.monotonic() - _fw0) * 1000.0))
+        assert out is not None  # perf only — NO PCC
+
+        if _PERF_TRACE:
+            try:
+                from models.experimental.perf_automation.agent.trace_replay import measure_adapter
+                from models.experimental.perf_automation.agent.perf_adapter import PipelineStageAdapter
+
+                def _build_for_perf(dev):
+                    from models.demos.vibevoice_1_5b.tt.pipeline import build_pipeline
+
+                    return build_pipeline(dev)
+
+                _prompt_ids = inputs
+                # Stage adapter profiles WHATEVER emit-e2e emitted: every PIPELINE_STAGES entry gets
+                # traced (+2CQ where the stage stages its inputs). Falls back to the single decode
+                # contract for pipelines that expose only decode_step.
+                _adapter = PipelineStageAdapter(_build_for_perf, _prompt_ids, batch=1)
+                measure_adapter(_adapter, device, mode="auto")
+            except Exception as _te:  # noqa: BLE001
+                print("TRACE_REPLAY_SKIPPED=%r" % (_te,), flush=True)
+    finally:
+        ttnn.close_device(device)
