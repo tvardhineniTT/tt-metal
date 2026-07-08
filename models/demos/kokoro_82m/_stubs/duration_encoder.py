@@ -25,6 +25,7 @@ reverse directions concatenated. AdaLayerNorm reuses the graduated native
 from __future__ import annotations
 
 import ttnn
+from models.demos.kokoro_82m._stubs._lstm_scan import run_bilstm
 from models.demos.kokoro_82m._stubs.ada_layer_norm import build as _build_adln
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -81,36 +82,9 @@ def build(device, torch_module):
         else:
             lstms.append(_build_lstm(block))
 
-    def _lstm_dir(xproj, d, T, reverse):
-        """xproj: [1, T, 4H] = X @ Wih + b (precomputed). Returns [1, T, H]."""
-        H = d["H"]
-        whh_t = d["whh_t"]
-        h = ttnn.zeros((1, 1, H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-        c = ttnn.zeros((1, 1, H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-        order = range(T - 1, -1, -1) if reverse else range(T)
-        outs = {}
-        for t in order:
-            xp_t = ttnn.slice(xproj, [0, t, 0], [1, t + 1, 4 * H])  # [1,1,4H]
-            gate = ttnn.add(xp_t, ttnn.matmul(h, whh_t, compute_kernel_config=compute_config))
-            i = ttnn.sigmoid(ttnn.slice(gate, [0, 0, 0], [1, 1, H]))
-            f = ttnn.sigmoid(ttnn.slice(gate, [0, 0, H], [1, 1, 2 * H]))
-            g = ttnn.tanh(ttnn.slice(gate, [0, 0, 2 * H], [1, 1, 3 * H]))
-            o = ttnn.sigmoid(ttnn.slice(gate, [0, 0, 3 * H], [1, 1, 4 * H]))
-            c = ttnn.add(ttnn.multiply(f, c), ttnn.multiply(i, g))
-            h = ttnn.multiply(o, ttnn.tanh(c))
-            outs[t] = h
-        seq = [outs[t] for t in range(T)]
-        return ttnn.concat(seq, dim=1, memory_config=_DRAM)  # [1, T, H]
-
     def _lstm(x, d, T):
-        # x: [1, T, in]. Bidirectional -> [1, T, 2H].
-        fwd = d["fwd"]
-        rev = d["rev"]
-        xproj_f = ttnn.linear(x, fwd["wih_t"], bias=fwd["bias"], compute_kernel_config=compute_config)
-        xproj_r = ttnn.linear(x, rev["wih_t"], bias=rev["bias"], compute_kernel_config=compute_config)
-        hf = _lstm_dir(xproj_f, fwd, T, reverse=False)
-        hr = _lstm_dir(xproj_r, rev, T, reverse=True)
-        return ttnn.concat([hf, hr], dim=-1, memory_config=_DRAM)  # [1, T, 2H]
+        # x: [1, T, in]. Bidirectional -> [1, T, 2H]. Uses the shared masked-capable scan.
+        return run_bilstm(device, compute_config, x, d["fwd"], d["rev"], d["H"])
 
     def _to_ttnn(t):
         if isinstance(t, ttnn.Tensor):

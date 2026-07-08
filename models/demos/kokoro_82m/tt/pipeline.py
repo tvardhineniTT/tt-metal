@@ -27,11 +27,14 @@ host prep — see determinism_protocol in e2e_plan.json.
 from __future__ import annotations
 
 import math
+import os
 import types
 
 import torch
 
 import ttnn
+from models.demos.kokoro_82m._stubs import _trace_alloc
+from models.demos.kokoro_82m._stubs._lstm_scan import build_trace_ctx, pop_trace_ctx, push_trace_ctx
 from models.demos.kokoro_82m._stubs.ada_i_n1d import build as build_ada_i_n1d
 from models.demos.kokoro_82m._stubs.ada_i_n_res_block1 import build as build_ada_i_n_res_block1
 from models.demos.kokoro_82m._stubs.adain_res_blk1d import build as build_adain_res_blk1d
@@ -85,6 +88,11 @@ _TRANSITIVE = {
 }
 
 PIPELINE_STAGES = ["encode", "prosody", "decode", "vocode"]
+
+# Experimental: enable the fixed-Cf frame-axis TRACE capture of decode/vocode. Proven host-free +
+# capture-faithful, but numerically incorrect until masked instance-norm lands (see KokoroTTPipeline
+# note). OFF by default so the shipped path stays correct (decode/vocode = single-CQ fallback).
+_FRAME_TRACE = os.environ.get("KOKORO_TRACE_FRAME") == "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -416,7 +424,8 @@ class KokoroTTPipeline:
         N = ttnn.reshape(N, [1, int(N.shape[-1])])
         return F0, N
 
-    def _decode(self, asr, F0_curve, N_curve, s):
+    def _decode_features(self, asr, F0_curve, N_curve, s):
+        """Acoustic decoder up to (but excluding) the generator. Returns the generator input `x`."""
         F0 = self.F0_conv(ttnn.reshape(F0_curve, [1, 1, int(F0_curve.shape[-1])]))
         N = self.N_conv(ttnn.reshape(N_curve, [1, 1, int(N_curve.shape[-1])]))
         x = ttnn.concat([asr, F0, N], dim=1, memory_config=_DRAM)
@@ -428,6 +437,10 @@ class KokoroTTPipeline:
                 x = ttnn.concat([x, asr_res, F0, N], dim=1, memory_config=_DRAM)
             x = block(x, s)
             res = res and (int(x.shape[1]) != 512)
+        return x
+
+    def _decode(self, asr, F0_curve, N_curve, s):
+        x = self._decode_features(asr, F0_curve, N_curve, s)
         return self.generator(x, s, F0_curve)
 
     # ===================================================================== #
@@ -446,10 +459,24 @@ class KokoroTTPipeline:
     # so their trace is capacity-pinned but degrades to single-CQ when the
     # captured length would overflow — the fallback is PRINTED, never silent.
     # ===================================================================== #
+    def _resolve_inputs(self, inputs):
+        """Return (input_ids, ref_s). The perf adapter calls *_trace_setup(None), so fall back to the
+        standard demo input when nothing (or no ref_s) is supplied."""
+        input_ids = ref_s = None
+        if isinstance(inputs, dict):
+            input_ids, ref_s = inputs.get("input_ids"), inputs.get("ref_s")
+        elif inputs is not None:
+            input_ids = inputs
+        if input_ids is None or ref_s is None:
+            di, dr = build_input(self.model)
+            input_ids = di if input_ids is None else input_ids
+            ref_s = dr if ref_s is None else ref_s
+        return input_ids, ref_s
+
     def encode_trace_setup(self, inputs, C=None):
         """Pin token axis to capacity C, pre-upload the padded embedding into a
         persistent device buffer OUTSIDE the trace. `inputs` = torch input_ids [1,T]."""
-        input_ids = inputs["input_ids"] if isinstance(inputs, dict) else inputs
+        input_ids, _ = self._resolve_inputs(inputs)
         T = int(input_ids.shape[-1])
         C = C or int(self.model.bert.config.max_position_embeddings)
         self._enc_C = C
@@ -484,33 +511,171 @@ class KokoroTTPipeline:
             self._bert_transformer = _bt(self.device, self.model.bert.encoder)
         return self._bert_transformer
 
-    # prosody/decode/vocode: capacity-pinned setup; single-CQ fallback printed.
+    # prosody: token-axis duration path is capacity-pinnable (T <= max_position_embeddings).
+    # The bidirectional LSTMs inside duration_encoder / prosody_predictor are made
+    # trace-capturable by the shared masked scan (a resident validity mask gates every
+    # padded timestep to a state no-op), so the whole duration prediction captures host-free
+    # at a fixed token capacity C. The downstream duration->frame ALIGNMENT (sum(pred_dur))
+    # is data-dependent and handled separately (see run_tts / decode).
+    @staticmethod
+    def _token_bucket(T, cap):
+        """Smallest power-of-2 capacity >= T (min 32), clamped to `cap` — one trace per bucket."""
+        C = 1 << max(5, (int(T) - 1).bit_length())
+        return min(C, int(cap))
+
+    def _pad_tokens(self, x_cd_t, C):
+        """Pad [1, D, T] -> [1, D, C] with zeros along the token axis (outside the trace)."""
+        D, T = int(x_cd_t.shape[1]), int(x_cd_t.shape[2])
+        if C == T:
+            return x_cd_t
+        pad = ttnn.zeros((1, D, C - T), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+        return ttnn.concat([x_cd_t, pad], dim=2, memory_config=_DRAM)
+
     def prosody_trace_setup(self, inputs, C=None):
-        self._warn_dynamic("prosody")
-        return None
+        """Host work OUTSIDE the trace: run encode, pad the token axis to a fixed capacity C,
+        and build the resident validity mask. `inputs` carries input_ids (+ optional ref_s)."""
+        input_ids, ref_s = self._resolve_inputs(inputs)
+        T = int(input_ids.shape[-1])
+        C = C or self._token_bucket(T, self.model.bert.config.max_position_embeddings)
+        self._pros_C, self._pros_T = C, T
+        self._pros_style = to_tt(self.device, ref_s[:, 128:])  # [1,128]
+        bert_dur = self.bert_fwd(input_ids)  # [1,T,768]
+        d_en = ttnn.transpose(self.bert_encoder(bert_dur), 1, 2)  # [1,512,T]
+        self._pros_den = self._pad_tokens(d_en, C)  # [1,512,C] resident (trace input buffer)
+        # host-side mirror for the 2CQ path: write_inputs restages this on cq1 to overlap the next
+        # utterance's upload with the traced compute (representative I/O; shape/dtype/layout match).
+        self._pros_den_host = ttnn.from_torch(
+            ttnn.to_torch(self._pros_den), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT
+        )
+        self._pros_ctx = build_trace_ctx(self.device, C, T)  # resident mask, built here (not in trace)
+        return self._pros_den
 
     def prosody_trace_step(self):
-        raise RuntimeError("prosody stage runs single-CQ (data-dependent alignment length)")
+        """ONE host-op-free forward at the fixed token capacity: duration prediction
+        (duration_encoder + LSTM + duration_proj) over the resident padded d_en. Pure ttnn."""
+        push_trace_ctx(self._pros_ctx)
+        try:
+            return self.prosody_fwd(self._pros_den, style=self._pros_style)  # [1, C, 50]
+        finally:
+            pop_trace_ctx()
 
-    def prosody_write_inputs(self, *a):
-        return None
+    def prosody_write_inputs(self):
+        """Stage the next utterance's d_en into the resident buffer on CQ1 (overlaps upload with the
+        traced compute on CQ0). Presence of this hook flips the stage into the 2CQ path."""
+        ttnn.copy_host_to_device_tensor(self._pros_den_host, self._pros_den, cq_id=1)
 
+    # decode / vocode: FRAME axis. The duration->frame count (sum(pred_dur)) is data-dependent, so we
+    # pin it to a bucketed capacity Cf = next_pow2(total) (<= _max_frames). The alignment matrix built
+    # against the resident _align_col buffer naturally zero-fills columns >= total, so en/asr are zero
+    # past the real frames; the frame-axis shared_lstm (bidirectional) runs the masked scan so those
+    # padded frames don't pollute the reverse pass. Every in-forward host allocation (conv-padding
+    # zeros, upsample ones, source/interp consts) is served from the _trace_alloc prealloc cache so the
+    # captured program is host-write-free. The waveform is fixed length Cf*hop; the real audio is the
+    # first total*hop samples (trimmed by the caller, OUTSIDE the trace).
+    def _frame_bucket(self, total):
+        Cf = 1 << max(5, (int(total) - 1).bit_length())
+        return min(Cf, int(self._max_frames))
+
+    def _prep_frame_inputs(self, inputs, C=None, speed=1.0):
+        """Host prep OUTSIDE the trace: run encode->duration->alignment at a fixed frame capacity Cf,
+        returning resident `en [1,640,Cf]`, `asr [1,512,Cf]`, styles, the frame trace ctx, and total."""
+        input_ids, ref_s = self._resolve_inputs(inputs)
+        T = int(input_ids.shape[-1])
+        s_style = to_tt(self.device, ref_s[:, 128:])  # [1,128]
+        dec_style = to_tt(self.device, ref_s[:, :128])  # [1,128]
+        bert_dur = self.bert_fwd(input_ids)
+        d_en = ttnn.transpose(self.bert_encoder(bert_dur), 1, 2)  # [1,512,T]
+        d = self.dur_enc_fwd(d_en, style=s_style)  # [1,T,640]
+        duration = self.prosody_fwd(d_en, style=s_style)  # [1,T,50]
+        dur_sig = ttnn.sum(ttnn.sigmoid(duration), dim=2)  # [1,T]
+        pd = ttnn.clamp(ttnn.round(ttnn.multiply(dur_sig, 1.0 / speed)), min=1.0)  # [1,T]
+        end = ttnn.cumsum(pd, dim=1)
+        start = ttnn.subtract(end, pd)
+        total = int(ttnn.to_torch(ttnn.sum(pd, dim=1)).item())  # host scalar (outside the trace)
+        Cf = C or self._frame_bucket(total)
+        col = ttnn.slice(self._align_col, [0, 0, 0], [1, T, Cf])  # [1,T,Cf]; cols>=total are all-zero
+        aln = ttnn.typecast(
+            ttnn.multiply(
+                ttnn.ge(col, ttnn.reshape(start, [1, T, 1])),
+                ttnn.lt(col, ttnn.reshape(end, [1, T, 1])),
+            ),
+            ttnn.float32,
+        )  # [1,T,Cf]
+        cc = ops.compute_config(self.device)
+        en = ttnn.matmul(ttnn.transpose(d, 1, 2), aln, compute_kernel_config=cc, memory_config=_DRAM)  # [1,640,Cf]
+        t_en = self.text_encoder_fwd(input_ids)  # [1,512,T]
+        asr = ttnn.matmul(t_en, aln, compute_kernel_config=cc, memory_config=_DRAM)  # [1,512,Cf]
+        ctx = build_trace_ctx(self.device, Cf, total)
+        return {
+            "en": en,
+            "asr": asr,
+            "s": s_style,
+            "dec_style": dec_style,
+            "Cf": Cf,
+            "total": total,
+            "T": T,
+            "ctx": ctx,
+        }
+
+    # NOTE (correctness): the fixed-Cf capture of decode/vocode is PROVEN host-free and replays with
+    # capture-fidelity PCC 1.0, BUT the fixed-Cf numerics diverge from the dynamic path (e2e waveform
+    # PCC ~0.33) because the decoder/generator use INSTANCE / adaptive-instance norm that reduces over
+    # the frame axis: the zero-padded frames (total..Cf) poison the per-channel mean/var for EVERY
+    # frame. A correct fix needs MASKED instance-norm at every norm layer, and the frame axis is
+    # UPSAMPLED (~x300) through the generator, so the valid length (and its mask) changes per layer —
+    # a deep, error-prone change. Until that lands, decode/vocode stay on the sanctioned single-CQ
+    # fallback by DEFAULT; the working capture path is preserved behind KOKORO_TRACE_FRAME=1 for the
+    # follow-up masked-norm work. encode/prosody (token axis, no cross-frame norm) are unaffected.
     def decode_trace_setup(self, inputs, C=None):
-        self._warn_dynamic("decode")
-        return None
+        if not _FRAME_TRACE:
+            self._warn_dynamic("decode")
+            return None
+        self._dec = self._prep_frame_inputs(inputs, C=C)
+        _trace_alloc.activate()  # cache-through: warmup fills, capture hits (no host writes)
+        return self._dec["asr"]
 
     def decode_trace_step(self):
-        raise RuntimeError("decode stage runs single-CQ (data-dependent alignment length)")
+        """Host-op-free at fixed Cf: masked frame-axis F0/N (shared_lstm) + acoustic decoder -> x.
+        (Experimental: numerically incorrect until masked instance-norm lands — see class note.)"""
+        if not _FRAME_TRACE:
+            raise RuntimeError("decode stage runs single-CQ (data-dependent alignment length)")
+        push_trace_ctx(self._dec["ctx"])
+        try:
+            F0, N = self._f0n_train(self._dec["en"], self._dec["s"])  # [1,Cf],[1,Cf]
+            return self._decode_features(self._dec["asr"], F0, N, self._dec["dec_style"])
+        finally:
+            pop_trace_ctx()
 
     def decode_write_inputs(self, *a):
         return None
 
     def vocode_trace_setup(self, inputs, C=None):
-        self._warn_dynamic("vocode")
-        return None
+        """Run everything up to the generator INPUT (x + F0 curve) at fixed Cf, resident, so
+        vocode_trace_step captures only the generator (source + upsampling + STFT-inverse)."""
+        if not _FRAME_TRACE:
+            self._warn_dynamic("vocode")
+            return None
+        self._voc = self._prep_frame_inputs(inputs, C=C)
+        _trace_alloc.activate()
+        push_trace_ctx(self._voc["ctx"])
+        try:
+            F0, N = self._f0n_train(self._voc["en"], self._voc["s"])
+            self._voc["x"] = self._decode_features(self._voc["asr"], F0, N, self._voc["dec_style"])
+            self._voc["F0"] = F0
+        finally:
+            pop_trace_ctx()
+        return self._voc["x"]
 
     def vocode_trace_step(self):
-        raise RuntimeError("vocode stage runs single-CQ (data-dependent waveform length)")
+        """Host-op-free generator at fixed Cf -> waveform [1,1,Cf*hop] (trim to total*hop outside).
+        (Experimental: numerically incorrect until masked instance-norm lands — see class note.)"""
+        if not _FRAME_TRACE:
+            raise RuntimeError("vocode stage runs single-CQ (data-dependent waveform length)")
+        push_trace_ctx(self._voc["ctx"])
+        try:
+            return self.generator(self._voc["x"], self._voc["dec_style"], self._voc["F0"])
+        finally:
+            pop_trace_ctx()
 
     def vocode_write_inputs(self, *a):
         return None
@@ -527,39 +692,59 @@ class KokoroTTPipeline:
 # --------------------------------------------------------------------------- #
 # Command 3 — self-tests
 # --------------------------------------------------------------------------- #
-def trace_capture_selftest(device, model=None):
+def trace_capture_selftest(device=None, model=None):
     """For each stage in PIPELINE_STAGES capture ONE step in
     begin/end_trace_capture, execute_trace it, release, and check the trace
     output matches the (eager) reference. Returns True iff every capturable
     stage captured host-free AND matched; dynamic-shape stages print a
-    single-CQ fallback (never silently dropped)."""
+    single-CQ fallback (never silently dropped).
+
+    Callable with no args (the tt_hw_planner trace probe does `fn()`): opens its own device with a
+    trace region + 2 command queues, then closes it."""
+    close = False
+    if device is None:
+        device = ttnn.open_device(device_id=0, l1_small_size=24576, trace_region_size=(1 << 30), num_command_queues=2)
+        close = True
+    try:
+        return _trace_capture_selftest_impl(device, model)
+    finally:
+        if close:
+            ttnn.close_device(device)
+
+
+def _trace_capture_selftest_impl(device, model=None):
     pipe = build_pipeline(device, model=model)
     input_ids, ref_s = build_input(pipe.model)
     all_ok = True
+    _trace_alloc.reset()  # cached buffers are device-bound; never reuse across a device open
 
-    for stage in PIPELINE_STAGES:
-        setup = getattr(pipe, f"{stage}_trace_setup")
-        step = getattr(pipe, f"{stage}_trace_step")
-        try:
-            setup({"input_ids": input_ids})
-            eager = ttnn.to_torch(step())  # reference (eager) output
-        except RuntimeError as e:
-            print(f"[trace] {stage}: single-CQ fallback ({e})")
-            continue
-        try:
-            tid = ttnn.begin_trace_capture(device, cq_id=0)
-            out = step()
-            ttnn.end_trace_capture(device, tid, cq_id=0)
-            ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
-            traced = ttnn.to_torch(out)
-            ttnn.release_trace(device, tid)
-            pcc = comp_pcc_flat(eager, traced)
-            ok = pcc >= 0.99
-            all_ok = all_ok and ok
-            print(f"[trace] {stage}: captured host-free, execute_trace PCC={pcc:.5f} {'OK' if ok else 'BAD'}")
-        except Exception as e:  # noqa: BLE001
-            all_ok = False
-            print(f"[trace] {stage}: capture FAILED: {type(e).__name__}: {e}")
+    try:
+        for stage in PIPELINE_STAGES:
+            setup = getattr(pipe, f"{stage}_trace_setup")
+            step = getattr(pipe, f"{stage}_trace_step")
+            try:
+                setup({"input_ids": input_ids, "ref_s": ref_s})
+                eager = ttnn.to_torch(step())  # reference (eager) output; also warms the prealloc cache
+            except RuntimeError as e:
+                print(f"[trace] {stage}: single-CQ fallback ({e})")
+                continue
+            try:
+                tid = ttnn.begin_trace_capture(device, cq_id=0)
+                out = step()
+                ttnn.end_trace_capture(device, tid, cq_id=0)
+                ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+                traced = ttnn.to_torch(out)
+                ttnn.release_trace(device, tid)
+                pcc = comp_pcc_flat(eager, traced)
+                ok = pcc >= 0.99
+                all_ok = all_ok and ok
+                print(f"[trace] {stage}: captured host-free, execute_trace PCC={pcc:.5f} {'OK' if ok else 'BAD'}")
+            except Exception as e:  # noqa: BLE001
+                all_ok = False
+                print(f"[trace] {stage}: capture FAILED: {type(e).__name__}: {e}")
+    finally:
+        _trace_alloc.deactivate()
+        _trace_alloc.reset()
 
     return all_ok
 

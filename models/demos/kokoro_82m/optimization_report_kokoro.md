@@ -8,6 +8,128 @@ Tracy profile** of the pipeline. The **auto-tuner applied 0 kernel changes** bec
 blocked by two hard gates on this machine (details below). The baseline profile itself is a
 genuine, reproducible deliverable and identifies exactly where the time goes.
 
+## 2026-07-08 · Session 3 — QB2 (sjc2-t3020): full loop ran on HW, discovery bug fixed, NO net win
+Moved the whole flow to the **QB2** box (`sjc2-t3020`, 4× P150 Blackhole, **249 GB RAM**) to get past
+the 61 GB desktop OOM. Fresh HTTPS clone of the fork into `/home/ttuser/work/tt-metal`, branch
+`tvardhineni/models_bringup` @ `21fb1d6`. Single-chip: `TT_VISIBLE_DEVICES=0` +
+`p150_mesh_graph_descriptor.textproto`. (NOTE: the optimizer's model-dir revert-to-HEAD will wipe an
+*uncommitted* edit to this report mid-run — write session notes only after the run, or commit them.)
+
+**Environment / unblocks**
+- **RAM OOM gone** (249 GB); the run that died on "Importing ops logs" at 61 GB now profiles cleanly.
+  Chunked-parser fix **not** needed.
+- **`create_venv.sh` now yields CPython 3.12.12** (was 3.10). Final `uv pip check` fails only on an
+  unrelated `fiftyone`↔`sse-starlette` pin (claude-agent-sdk bump) — cosmetic; re-ran with
+  `--skip-compat-check --force`.
+- **tt-lang blocker RESOLVED:** on 3.12, `ensure_tt_lang` reports **`tt-lang available (1.0.1)`**
+  (cp312 wheels), so the kernel rung is finally live.
+- **Sanity passed** on device 0: e2e waveform PCC **0.9198**, log-spectrogram **0.9933** (1 passed
+  ~67 s); `demo_tts` → `kokoro_tt.wav` (WAVE 16-bit mono 24 kHz).
+
+**Discovery bug (Session-2's open TODO) — ROOT-CAUSED + FIXED**
+- The `discovery failed (before_loop produced no manifest)` error was **not** a manifest-handoff bug.
+  `before_loop` finishes all work, writes a **valid** `manifest.json`, sets `state=BEFORE_LOOP_DONE`,
+  and `main()` returns 0. The process then **segfaults in `_ttnn.so` during interpreter teardown**
+  (kernel log: `python[…]: segfault at 0 … in _ttnn.so`, null-deref at finalization) → child exits
+  with a signal → `cc_optimize/run.py::discover()` saw `rc != 0` and **discarded the good manifest**.
+- **Fix (uncommitted, in `cc_optimize/run.py`):** `discover()` now accepts a **fresh** manifest whose
+  sibling `state.json` is `BEFORE_LOOP_DONE` even when `rc != 0` (teardown-only crash); added
+  `_run_state()` + manifest-mtime freshness check. Only a genuinely incomplete discovery fails now.
+  (A plain `ttnn.open/close` exits 0, so the crash is specific to the discovery process teardown.)
+
+**Loop ran for the first time on Kokoro — outcome: NO net device win (stopped manually mid round 1, ~48 min)**
+- `device_ms` **89.25 → ~89.26** (unchanged) when stopped. Baseline buckets on this branch are much
+  lower than Session 1/2 (datamove 41.2 / eltwise 29.9 / matmul 17.5 / host 16.2; layout-churn now
+  **596× = 20.3 ms**, was 3139× = 109 ms). Roofline floor ≈ 42 ms. Full-model e2e (BEFORE) = 2345 ms.
+- **Biggest gap `TilizeWithValPadding` (~14.7 ms) + `UntilizeWithUnpadding` (~4.1 ms) cleared as
+  `structural`/irreducible** — the per-op knob+kernel ladder cannot touch them. This is the same
+  layout-churn; it needs a source-level layout fix, not a lever.
+- **tt-lang rung actually exercised (the payoff of 3.12):** the agent authored a real fused LSTM-cell
+  tt-lang kernel (`tt/lstm_cell_ttl.py`, `@ttl.operation grid=auto`, compute + 2 datamovement kernels)
+  collapsing the LSTM's 5-op elementwise sequence, validated standalone on-device (max abs err
+  ~0.0016), wired it in, and **passed PCC = 0.9910**. But **`measure_candidate` = 89.26 ms →
+  `beat_baseline: false`** → reverted. Reason: that eltwise op is *dispatch/count-bound* (thousands
+  of tiny ops), so fusing one cell doesn't reduce net device time.
+- Session totals: 4 commits / 3 reverts (all PCC-gated), 2 knobs distilled; all reverted at stop.
+
+**Conclusion**
+- The SELECT→APPLY→gate→measure loop now runs cleanly on real HW (incl. the first working tt-lang
+  kernel + PCC pass), but the **auto-tuner cannot meaningfully speed up Kokoro**: cost is dominated by
+  **structural layout churn** (tilize/untilize, ruled irreducible) and **many small dispatch-bound
+  eltwise/host ops**. The real wins remain the **source-level, tt-lang-independent** targets already
+  documented below (kill layout churn; collapse the remaining host ops). This run's value is the
+  *proof on hardware* that the per-op ladder is exhausted here.
+- **Workspace left clean:** model source reverted to HEAD `21fb1d6ab` (agent's `lstm_cell_ttl.py`
+  removed). Uncommitted only: `cc_optimize/run.py` `discover()` fix, the one-time
+  `tt_metal/impl/profiler/profiler.cpp` heal (+ `.perfauto_bak`), and `kokoro_tt.wav`.
+- Run log `/tmp/optimize.log`; artifacts under `models/experimental/perf_automation/runs/2026-07-08T00-26-11/`.
+
+## 2026-07-08 · Session 3b — masked bidirectional LSTM (TRACE ENABLER) — PROTOTYPED + VALIDATED
+The long-standing trace blocker was that a fixed-capacity padded bidirectional LSTM lets the reverse
+pass start in the padded tail and pollute every real frame (PCC 0.9933 -> ~0.28). Searched the whole
+repo: **no other model has trace-compatible bidirectional/masked recurrence** (transfuser GRU is
+host-only; mamba `prefix_scan` is forward-only; gemma4 has trace-safe single-step buffer reset;
+informer has an on-device seq mask for attention). So we prototyped it in `_stubs/l_s_t_m.py`.
+
+**Approach (opt-in via env; default path byte-identical):** run the SAME `C` unrolled cells every call
+(trace-shaped) and gate each `h`/`c` update with a per-timestep validity mask `m_t = (t < T_valid)`,
+so padded frames are a state no-op. A reverse pass then keeps the initial zero state until the true
+last frame `T_valid-1`, reproducing the dynamic pass. Env knobs (all default OFF):
+`KOKORO_LSTM_TRACE_CAP`/`KOKORO_LSTM_TRACE_PAD` (force fixed capacity), `KOKORO_LSTM_TRACE_BIASPAD`
+(fill padded gates with the linear bias = emulates padding `x` pre-projection), `KOKORO_LSTM_TRACE_NOMASK`
+(debug: disable mask).
+
+**Validated on the authoritative `test_e2e_tts` gate (4 runs):**
+
+| # | scenario | e2e PCC | log-spec PCC | result |
+|---|---|---:|---:|---|
+| 1 | default (dynamic, no pad) | 0.9198 | 0.9933 | PASS — refactor safe |
+| 2 | masked, zero-pad +32 | 0.9198 | 0.9933 | PASS |
+| 3 | bias-pad +32, **NO mask** (control) | **0.0839** | 0.9256 | **FAIL** — reproduces the collapse |
+| 4 | bias-pad +32, **WITH mask** | 0.9198 | 0.9933 | **PASS** (bit-identical to dynamic) |
+
+Run #3 is the documented failure (polluted backward pass: `pred_dur` mismatch, waveform PCC 0.08); run
+#4 proves the mask is the mechanism that fixes it. Two findings: (a) zero-padding the *projected* gate
+input is itself benign (a zero-input cell from zero state is a fixed point), so run #2 holds even
+unmasked; (b) the mask is REQUIRED once any nonzero contribution reaches padded gates (the realistic
+pre-projection / bias-leak case, run #3->#4). The mask covers both, so it's the robust choice.
+
+**Trace + 2CQ ladder (correctness of the recurrence is done):**
+- **[DONE] Step 1 — device-resident mask.** Replaced the host scalar `m = 1.0 if t < T_valid` with a
+  pure-ttnn `ttnn.lt(iota, T_valid)` device mask (`KOKORO_LSTM_TRACE_DEVMASK=1`), so the per-step gate
+  has NO host control flow → the op sequence is identical for any length (trace-shaped). Validated on
+  `test_e2e_tts`: DEVMASK+zero-pad+32 and DEVMASK+bias-pad+32 both hold e2e 0.9198 / log-spec 0.9933
+  PASS (bit-identical to host-scalar mask). Trace version keeps `iota` resident and writes `T_valid`
+  into a resident buffer OUTSIDE the trace, leaving the `ttnn.lt` as the only per-capture op.
+- **[DONE] Step 1b — shared masked-scan primitive.** Discovered the bi-LSTM cell-unroll was
+  **triplicated** (`l_s_t_m` on the frame axis; inline copies inside `duration_encoder` and
+  `text_encoder` on the token axis). Extracted ONE primitive `_stubs/_lstm_scan.py::run_bilstm`
+  (dynamic + masked paths, host/device mask, env knobs) and refactored all three stubs onto it.
+  Validated: `test_l_s_t_m` PASS; `duration_encoder`/`text_encoder` per-stub PCC harness SKIPs
+  (synthetic-input incompatible — the test itself says "validate via the top-level demo"), so the
+  authoritative gate is e2e. Default e2e byte-identical (0.9198 / 0.9933 PASS); and with ALL THREE
+  LSTMs forced onto the masked device path (`PAD=32 DEVMASK=1`) e2e still 0.9198 / 0.9933 PASS — the
+  masked primitive is correct at both the token and frame axes simultaneously.
+- **[TODO] Step 2 — bucketed capacities** `C` (power-of-2, token axis ≤512 / frame axis ≤2048), one
+  trace per bucket, mirroring `tt_transformers/tt/common.py`.
+- **[DONE] Step 3 — `pipeline.py::prosody_trace_setup/step` wired + captured.** setup pads the token
+  axis to a bucketed `C = next_pow2(T)` in `[32, max_position_embeddings]` (folds in Step 2) and builds
+  the resident mask; step runs `prosody_fwd` (duration_encoder + LSTM + duration_proj) pure-ttnn with
+  the trace ctx pushed. `trace_capture_selftest` (device `trace_region_size=1<<28`) now reports
+  **`prosody: captured host-free, execute_trace PCC=1.00000 OK`** (was single-CQ fallback), alongside
+  the pre-existing `encode`. Default e2e unchanged. Two trace-API rules baked into the primitive: (1) NO
+  tensor creation inside a trace (host writes → fatal) — zero-state is a resident cache, mask built in
+  setup; (2) `open_device` needs a large `trace_region_size`.
+- **[TODO] Step 4 — capacity-pin the duration→frame alignment** (the other data-dependent axis,
+  `sum(pred_dur)`): extend the resident `_align_col` buffer (pipeline.py:390) to fixed frame capacity
+  + validity mask instead of slicing to dynamic `T`.
+- **[TODO] Step 5 — 2nd command queue:** CQ1 stages next-utterance inputs (`*_write_inputs` hooks
+  already stubbed) while CQ0 runs `execute_trace`; replicate for decode/vocode.
+- **[TODO] Step 6 — verify + measure:** `trace_capture_selftest` + emit-e2e trace+2CQ gate; confirm
+  prosody captures host-free at PCC ≥ 0.99 and measure the e2e win (host/dispatch-bound cost is exactly
+  what trace+2CQ targets — the structural lever the per-op auto-tuner could not pull).
+All changes confined to `_stubs/l_s_t_m.py` so far (opt-in); default gate unchanged (run #1).
+
 ## 2026-07-07 · Session 2 — auto-optimizer run from the persistent repo (PAUSED, resume tomorrow)
 Re-ran the `optimize` tool, this time correctly from the **persistent main repo**
 (`/home/ttdeploy/teja/tt-metal-tv`), not the ephemeral `/tmp` worktree. Key outcomes:
