@@ -366,3 +366,96 @@ Per-stage (device-synced, S=20, one frame): prefill LM (seq=73) 0.068s · diffus
 optimize levers, in order: (1) keep the DDPM loop resident on-device (kill the 20 host round-trips
 /frame) + enable trace, (2) KV-cache the LM decode (today O(L) recompute per token), (3) trace+2CQ
 the run loop, (4) recover the vocode trace-capture (single-CQ today).
+
+## Checkpoint commit (before optimize)
+`bdf6fcc19f models/demos/vibevoice_1_5b: land VibeVoice-1.5B TTNN bring-up + e2e + baseline`
+— 136 files (pipeline, demo, tests, capture driver, `_vibevoice_logs/` report+scripts+wavs).
+`_captured/*.pt` (21M) left untracked per repo `*.pt` ignore; not pushed.
+
+## optimize — launched overnight (~12:01 AM, tmux `vv_opt`)
+```
+python -m scripts.tt_hw_planner optimize models/demos/vibevoice_1_5b \
+  --box QB2 --mesh 1,1 --devices 0 \
+  --pcc-test .../tests/e2e/test_e2e_tts.py::test_e2e_tts --engine cc --max-rounds 6
+```
+- Log: `_vibevoice_logs/optimize_latest.log`. In-place (planner-emitted); `startup_reset` restores
+  to the checkpoint `bdf6fcc19` on each reset, so our committed work is the safety net.
+- PCC gate = the e2e test at threshold **0.95** (perf workload auto-generated from it).
+- Preflight OK: env_check p150a/blackhole/130 cores, agent_sdk healthy, using `claude` login creds.
+
+### optimize RESULT (~5:30 AM) — no speedup (1.00×), and WHY
+Summary: `baseline 447.13 ms -> final 447.13 ms (+0.0%, 1.00x)`, **0 kernel attempts, 0 wins**.
+Checkpoint `bdf6fcc19` intact (nothing committed/mutated). Two things caused this:
+
+1. **Environment blocker (primary): `/tmp` / root fs hit 100% full overnight.** The agent
+   transcript shows tracy-csvexport crashing with SIGABRT/ENOSPC ("temp filesystem completely
+   full, 0MB free"); the agent spent its session diagnosing disk instead of optimizing, so no
+   levers were tried. Root cause: `perf_automation/runs/` dumps ~10–15 GB of tracy profiles per
+   run and the 914 GB root fs was already ~97% full. Freed 23 GB by deleting the two finished
+   optimize run dirs (now 94% / 53 GB free).
+2. **Structural ceiling (the real story): the pipeline is NOT fully on-device.** Scorecard:
+   `fully on device: NO -> trace + 2CQ blocked; host round-trips: ttnn.from_torch`. Our
+   `VibeVoiceTTS.run()` shuttles tensors host↔device inside the loop (per-DDPM-step `_tt`/`_th`,
+   per-frame `ttnn.from_torch`), which BLOCKS trace+2CQ — the cc engine's main structural lever.
+   The per-op knob/kernel tuner (grid/dtype/cpp) cannot fix a host-loop structure, so even a
+   disk-clean re-run would yield little.
+
+**Conclusion:** the real speedup is a MANUAL structural rewrite of `tt/pipeline.py`, not automated
+knob-tuning: (1) keep the DDPM diffusion loop resident on-device (drop per-step host round-trips),
+(2) keep the AR loop resident + add KV cache (today it's full-recompute, no cache), (3) then enable
+trace+2CQ in the run loop, (4) recover the vocode trace-capture. All guarded by the e2e PCC ≥ 0.95
+gate + our `bench_baseline.py` RTF measurement (baseline ~0.4× real-time).
+
+### tt-lang rung — why it's unavailable here (checked, can't fix on this box)
+Investigated whether we're stale/misconfigured: **we're not.** Repo is up to date — `0` commits
+behind `upstream/feature/tt-hw-planner` (we're 7 *ahead* with local work), and we already have the
+`optimize: tt-lang resilience` commit. The real reason: **`tt-lang` is a separate pip wheel that
+ships cp312-only** (verified every release 1.0.1→1.1.5 on PyPI is `cp312` wheels, no cp310, no
+sdist), but this tt-metal venv is **CPython 3.10.19** (`uv`-managed) with a locally-built `ttnn`.
+So the wheel won't install here; the "other machine" that had tt-lang enabled is on Python 3.12.
+Enabling it would require migrating the whole tt-metal/ttnn build to 3.12 (multi-hour rebuild +
+re-verify) — out of scope for tonight and unnecessary: the optimize ladder is
+`grid → dtype → tt-lang → cpp`, tt-lang is only rung 3, and our biggest wins (resident on-device
+DDPM loop, KV cache, trace+2CQ) are structural host-loop transforms + grid/dtype/cpp rungs, none of
+which need tt-lang. Restarted the overnight run without it (new log `optimize_latest.log`).
+
+## Manual structural optimize — Step 1: resident on-device diffusion loop
+
+Started the manual rewrite of `tt/pipeline.py`, gated on the e2e PCC test (threshold 0.95) with
+before/after captured every step.
+
+**Pre-change baseline (gate green):** e2e PCC **0.9998** (stage latents 0.99845, audio 0.98721,
+semantic 0.99980), 66 s. Log `_vibevoice_logs/e2e_before.log`.
+
+**What Step 1 changed.** The DDPM sampler (`_sample_latent`) used to round-trip host↔device every
+solver step: upload `speech`, upload the timestep, run the on-device head, **download `eps`**, then
+run the scheduler's `.step()` on host — 2 transfers × S steps × N frames, and the final latent came
+back to host and was re-uploaded twice (for the vocoder and the connector). We discovered the
+reference scheduler is a `DPMSolverMultistepScheduler` (**dpmsolver++, order-2, midpoint,
+v_prediction** — *not* plain DDPM, and *not* epsilon; the `v_prediction` was caught by an assertion
+on the first run). Because every per-step coefficient is a **scalar** function of the fixed timestep
+schedule, and each update is a linear combination of on-device tensors (`sample`, `eps`, the x0
+history), we ported the solver to TTNN: extract the scalars once from the host scheduler
+(`_dpm_schedule`), then run the whole loop resident on device (scalar-weighted `ttnn` add/sub/mul),
+keeping the latent on-device to feed the vocoder/connector with **zero per-step round-trips**.
+
+**After Step 1 (gate green):** e2e PCC **0.99983** — numerically identical, and stage `latents`
+PCC actually nudged **up** 0.99845 → 0.99857 (staying resident avoids the host float32 round-trip).
+All 19 graduated stubs still invoked. Log `_vibevoice_logs/e2e_after_ddpm.log`.
+
+**RTF impact — the honest result: ~0×.** N=39/S=20 went 11.98 s → 12.36 s (within noise); the
+diffusion stage measured 0.091 s → 0.094 s. **The per-step round-trips of tiny `[1,64]` tensors
+were never the bottleneck.** Per-frame time (~0.325 s) is COMPUTE-bound and split roughly evenly
+across LM recompute (0.068 s, grows with sequence), diffusion head ×20 (0.094 s), acoustic decode
+(0.083 s), semantic encode (0.081 s) — all eager op-dispatch, not data movement. So Step 1's payoff
+is **structural, not latency**: the diffusion stage is now fully resident/traceable and two
+`from_torch` calls per frame are gone from the hot path (needed for the trace+2CQ "fully on device"
+gate). It is PCC-safe with no downside, so it stays.
+
+**Re-scoped plan from this measurement.** Because we're compute-bound, the real levers are (a) LM
+**KV-cache** (turn O(L) full-recompute into O(1) decode — a large, risky rewrite of the graduated
+`qwen2_decoder_layer`/`qwen2_model` stubs; modest standalone win, ~0.4→~0.5× RTF), (b) **trace** the
+fixed-shape per-frame op sequence to kill eager-dispatch overhead (needs KV-cache for a fixed LM
+shape + host argmax handling), and (c) the now-unblocked **automated per-op tuner** (grid/dtype on
+the conv-heavy decode/semantic matmuls). None of these individually reaches real-time; getting
+there needs KV-cache + trace + per-op tuning together.

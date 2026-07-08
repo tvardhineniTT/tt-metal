@@ -26,12 +26,14 @@ and is composed entirely of the 19 graduated native TTNN stubs under `_stubs/`:
   waveform = concat(audio chunks)
 
 Contract compliance: the TT hot path is pure TTNN. HF/torch appears only in SETUP
-(processor feature extraction, weight extraction at build, and the DDPM scheduler's
-elementwise coefficient update, which is not a graduated module and uses no forbidden
-op) and in the `tt/reference.py` golden. The diffusion `eps` at every ddpm step comes
-from the on-device graduated head, so the chain is self-fed: no reference tensor is
-injected at any joint. `cfg_scale=1.0` -> the CFG negative branch is a no-op and is
-omitted (see reference.py).
+(processor feature extraction, weight extraction at build, and extracting the DPM-solver's
+*scalar* per-step coefficients from the reference scheduler once — the coefficients are
+functions of the fixed timestep schedule only, not tensors) and in the `tt/reference.py`
+golden. The diffusion loop now runs FULLY on device: the graduated head produces `eps`
+and the DPM-solver update (a scalar-weighted elementwise combination) is applied with TTNN
+ops, so the acoustic latent never leaves the device inside the loop. The chain is self-fed:
+no reference tensor is injected at any joint. `cfg_scale=1.0` -> the CFG negative branch is
+a no-op and is omitted (see reference.py).
 """
 
 from __future__ import annotations
@@ -179,6 +181,9 @@ class VibeVoiceTTS:
         self._embw_host = m.get_input_embeddings().weight.detach().float()  # [V,1536]
         self.embed_w = _tt(self._embw_host, dtype=ttnn.bfloat16, device=device)
 
+        # on-device DPM-solver schedule cache (keyed by #steps S); see _dpm_schedule
+        self._dpm_cache: dict = {}
+
     # ── prefill: build inputs_embeds on device ──────────────────────────────────
     def _embed_ids(self, ids_row):
         ids_tt = _tt_ids(ids_row, self.device)
@@ -208,20 +213,92 @@ class VibeVoiceTTS:
         embeds = ttnn.concat([pre, speech_conn, post], dim=1, memory_config=_DRAM)  # [1,L,1536]
         return embeds
 
-    # ── diffusion sampling: on-device head + ddpm (S steps), shared noise ───────
+    # ── DPM-solver schedule: precompute per-step scalars + timestep tensors ─────
+    def _dpm_schedule(self, S):
+        """Build (and cache) the resident on-device DPM-solver schedule for S steps.
+
+        The reference scheduler is a `DPMSolverMultistepScheduler` (dpmsolver++, order-2,
+        midpoint, epsilon-prediction). Every per-step coefficient is a *scalar* function
+        of the fixed sigma schedule, and each update is a linear combination of on-device
+        tensors (`sample`, `eps`, and the x0 history). We extract those scalars here from
+        the host scheduler (identical math), so the per-step device update is exact and
+        needs zero host round-trips. Step-order (see scheduler.step): step 0 is first-order
+        (no history yet); the final step is first-order (final_sigmas_type="zero"); the rest
+        are second-order midpoint. SDE variants (which inject noise) are not configured."""
+        cached = self._dpm_cache.get(S)
+        if cached is not None:
+            return cached
+        sch = self.scheduler
+        assert sch.config.algorithm_type == "dpmsolver++", sch.config.algorithm_type
+        assert sch.config.solver_type == "midpoint", sch.config.solver_type
+        assert sch.config.prediction_type in ("epsilon", "v_prediction"), sch.config.prediction_type
+        assert sch.config.solver_order == 2, sch.config.solver_order
+        assert not sch.config.thresholding, "thresholding not supported by on-device solver"
+        pred = sch.config.prediction_type
+        sch.set_timesteps(S)
+        sigmas = sch.sigmas  # [S+1] (final == 0 for final_sigmas_type="zero")
+        ts = sch.timesteps  # [S]
+
+        def a_s(sig):
+            a, s = sch._sigma_to_alpha_sigma_t(sig)
+            return float(a), float(s)
+
+        steps = []
+        for k in range(S):
+            a_s0, s_s0 = a_s(sigmas[k])  # "current" sigma_s0
+            a_t, s_t = a_s(sigmas[k + 1])  # "next" sigma_t
+            lam_t = float(torch.log(torch.tensor(a_t)) - torch.log(torch.tensor(s_t)))
+            lam_s0 = float(torch.log(torch.tensor(a_s0)) - torch.log(torch.tensor(s_s0)))
+            h = lam_t - lam_s0
+            g = a_t * (float(torch.exp(torch.tensor(-h))) - 1.0)  # alpha_t*(exp(-h)-1)
+            A = s_t / s_s0  # sigma_t/sigma_s0
+            # convert_model_output -> x0 = cc_sample*sample + cc_eps*model_output
+            if pred == "v_prediction":  # x0 = alpha_s0*sample - sigma_s0*v
+                cc_sample, cc_eps = a_s0, -s_s0
+            else:  # epsilon: x0 = sample/alpha_s0 - (sigma_s0/alpha_s0)*eps
+                cc_sample, cc_eps = 1.0 / a_s0, -s_s0 / a_s0
+            first_order = (k == 0) or (k == S - 1)
+            entry = dict(first=first_order, A=A, g=g, cc_sample=cc_sample, cc_eps=cc_eps)
+            if not first_order:
+                a_s1, s_s1 = a_s(sigmas[k - 1])
+                lam_s1 = float(torch.log(torch.tensor(a_s1)) - torch.log(torch.tensor(s_s1)))
+                h_0 = lam_s0 - lam_s1
+                r0 = h_0 / h
+                # x_t = A*sample - g*(1 + 0.5/r0)*x0 + (0.5*g/r0)*x0_prev
+                entry["c_x0"] = -g * (1.0 + 0.5 / r0)
+                entry["c_prev"] = 0.5 * g / r0
+            steps.append(entry)
+            entry["t_tt"] = _tt(ts[k].reshape(1).to(torch.float32), device=self.device)
+        self._dpm_cache[S] = steps
+        return steps
+
+    # ── diffusion sampling: FULLY on-device head + DPM-solver (S steps) ─────────
     def _sample_latent(self, cond_tt, noise):
-        """condition [1,1536] on device -> acoustic latent [1,64] (host tensor).
-        The eps at every step is the on-device graduated diffusion head; the DDPM
-        scheduler update (not a graduated module, no forbidden op) is elementwise."""
-        self.scheduler.set_timesteps(self.S)
-        speech = noise.to(torch.float32).clone()  # [1,64] host
-        for ti in self.scheduler.timesteps:
-            speech_tt = _tt(speech, device=self.device)
-            t_tt = _tt(ti.reshape(1).to(torch.float32), device=self.device)
-            eps_tt = self.diff_head(speech_tt, t_tt, cond_tt)  # [1,64] on device (graduated)
-            eps = _th(eps_tt)
-            speech = self.scheduler.step(eps, ti, speech).prev_sample
-        return speech  # [1,64]
+        """condition [1,1536] on device -> acoustic latent [1,64] **on device**.
+
+        Resident on-device diffusion: the initial noise is uploaded once, then every
+        DPM-solver step runs entirely on device (graduated head + scalar-weighted
+        elementwise update), keeping `sample`/`eps`/x0-history resident. No per-step
+        host<->device round-trips; the returned latent stays on device to feed vocode."""
+        sched = self._dpm_schedule(self.S)
+        # noise may be pre-uploaded (device tensor) by run(), or a host tensor (isolated use)
+        sample = noise if isinstance(noise, ttnn.Tensor) else _tt(noise.to(torch.float32), device=self.device)
+        x0_prev = None
+        for st in sched:
+            eps = self.diff_head(sample, st["t_tt"], cond_tt)  # [1,64] device (graduated)
+            # x0 = cc_sample*sample + cc_eps*eps
+            x0 = ttnn.add(ttnn.multiply(sample, st["cc_sample"]), ttnn.multiply(eps, st["cc_eps"]))
+            if st["first"]:
+                # x_t = A*sample - g*x0
+                sample = ttnn.subtract(ttnn.multiply(sample, st["A"]), ttnn.multiply(x0, st["g"]))
+            else:
+                # x_t = A*sample + c_x0*x0 + c_prev*x0_prev
+                sample = ttnn.add(
+                    ttnn.add(ttnn.multiply(sample, st["A"]), ttnn.multiply(x0, st["c_x0"])),
+                    ttnn.multiply(x0_prev, st["c_prev"]),
+                )
+            x0_prev = x0
+        return sample  # [1,64] on device
 
     # ── the real chained forward ────────────────────────────────────────────────
     def run(self, inputs, tokenizer, collect=False):
@@ -231,6 +308,8 @@ class VibeVoiceTTS:
         valid_t = torch.tensor(valid)
 
         embeds = self._prefill_embeds(inputs)  # [1,L,1536] device
+        # pre-upload the per-frame diffusion noises once (last per-frame from_torch off the hot path)
+        noises_tt = [_tt(n.to(torch.float32), device=self.device) for n in inputs["noises"]]
         out = {"tokens": [], "latents": [], "audio": [], "semantic": [], "feedback": [], "hidden_last": []}
         audio_chunks = []
         diff_count = 0
@@ -247,18 +326,22 @@ class VibeVoiceTTS:
                 out["hidden_last"].append(_th(last2).reshape(1, -1).clone())
             if ntok == diff_id:
                 cond_tt = last2  # [1,1536] on device (condition, self-fed from TT LM)
-                latent = self._sample_latent(cond_tt, inputs["noises"][diff_count])  # [1,64] host
+                latent = self._sample_latent(cond_tt, noises_tt[diff_count])  # [1,64] DEVICE
                 if collect:
-                    out["latents"].append(latent.clone())
-                scaled = (latent / self.scaling - self.bias).reshape(1, self.acoustic_vae, 1)  # [1,64,1]
-                audio = self.decoder(_tt(scaled, device=self.device))  # [1,1,3200] device
+                    out["latents"].append(_th(latent).clone())
+                # scaled = (latent/scaling - bias) as [1,64,1], stays on device
+                scaled = ttnn.reshape(
+                    ttnn.subtract(ttnn.multiply(latent, 1.0 / self.scaling), self.bias),
+                    [1, self.acoustic_vae, 1],
+                )
+                audio = self.decoder(scaled)  # [1,1,3200] device
                 audio_chunks.append(audio)
                 if collect:
                     out["audio"].append(_th(audio).clone())
                 _none, semantic = self.semantic_model(audio)  # semantic [1,1,128] device
                 if collect:
                     out["semantic"].append(_th(semantic).clone())
-                latent_tt = _tt(latent.reshape(1, 1, self.acoustic_vae), device=self.device)  # [1,1,64]
+                latent_tt = ttnn.reshape(latent, [1, 1, self.acoustic_vae])  # [1,1,64] device
                 a_emb = self.acoustic_conn(latent_tt)  # [1,1,1536]
                 s_emb = self.semantic_conn(semantic)  # [1,1,1536]
                 feedback = ttnn.add(a_emb, s_emb)  # [1,1,1536]
