@@ -148,18 +148,33 @@ def build(device, torch_module):
         return ttnn.matmul(h, down_w, compute_kernel_config=compute_config, memory_config=_DRAM)
 
     def forward(
-        hidden_states, *args, position_embeddings=None, attention_mask=None, past_kv=None, use_cache=False, **kwargs
+        hidden_states,
+        *args,
+        position_embeddings=None,
+        attention_mask=None,
+        past_kv=None,
+        use_cache=False,
+        kv_buf=None,
+        cache_pos=None,
+        **kwargs,
     ):
         """GQA + RoPE + SwiGLU decoder layer.
 
-        Optional KV-cache (opt-in, `use_cache=True`): the *new* tokens' post-RoPE K and pre-RoPE V
-        are appended to `past_kv=(k_past, v_past)` (both `[B, num_kv_heads, T_past, head_dim]`,
-        pre-`repeat_kv`) and the layer attends the new queries over the full cached K/V. When
-        `use_cache` is truthy the layer additionally returns the updated `(k_all, v_all)`. With the
-        defaults (`past_kv=None`, `use_cache=False`) the math and the return type are byte-for-byte
-        identical to the original full-sequence path, so the isolated per-layer PCC harness is
-        unaffected. RoPE is applied at each token's own absolute position (encoded in the caller's
-        cos/sin), so a cached K stays correct across steps and concatenation is exact."""
+        Three cache modes (all opt-in; the defaults reproduce the original full-sequence path
+        byte-for-byte, so the isolated per-layer PCC harness is unaffected):
+
+        * **none** (`past_kv=None, kv_buf=None`): full attention over the T input tokens.
+        * **growing cache** (`use_cache=True`, `past_kv=(k,v)`): the new tokens' post-RoPE K /
+          pre-RoPE V are `concat`-appended to `past_kv` (both `[B, num_kv_heads, T_past, head_dim]`)
+          and the updated `(k_all, v_all)` is returned. O(L) but grows the allocation each step.
+        * **fixed-capacity** (`kv_buf=(k_cache, v_cache)` pre-allocated `[B, num_kv_heads, C, head_dim]`):
+          the K/V are written IN PLACE — `fill_cache` at seq 0 for a prefill block (T>1), or
+          `update_cache` at `cache_pos` for a single decode token (T==1) — so no per-step allocation
+          grows. A decode step attends over the FULL capacity C (fixed shape, trace-ready); the
+          caller supplies an additive `[B,1,1,C]` mask that blocks the not-yet-written positions.
+
+        RoPE is applied at each token's own absolute position (via the caller's cos/sin), so cached
+        K stays correct across steps."""
         x = _to_ttnn_f32(hidden_states)
         B, T, _ = x.shape
 
@@ -179,16 +194,29 @@ def build(device, torch_module):
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
 
-        # KV-cache: append the new tokens' K/V (pre-repeat) onto the running cache.
-        if past_kv is not None:
-            k_past, v_past = past_kv
-            k = ttnn.concat([k_past, k], dim=2, memory_config=_DRAM)
-            v = ttnn.concat([v_past, v], dim=2, memory_config=_DRAM)
-        new_kv = (k, v) if use_cache else None
+        new_kv = None
+        if kv_buf is not None:
+            # fixed-capacity KV: write in place, attend over the full pre-allocated capacity.
+            k_cache, v_cache = kv_buf
+            if T > 1:  # prefill: seed the cache from seq 0
+                ttnn.fill_cache(k_cache, k, 0)
+                ttnn.fill_cache(v_cache, v, 0)
+                k_att, v_att, T_kv = k, v, T  # prefill still does local causal attention
+            else:  # decode: append one token at cache_pos, attend over all C
+                ttnn.update_cache(k_cache, k, cache_pos)
+                ttnn.update_cache(v_cache, v, cache_pos)
+                k_att, v_att, T_kv = k_cache, v_cache, int(k_cache.shape[2])
+        else:
+            # growing cache: append new tokens' K/V (pre-repeat) onto the running cache
+            if past_kv is not None:
+                k_past, v_past = past_kv
+                k = ttnn.concat([k_past, k], dim=2, memory_config=_DRAM)
+                v = ttnn.concat([v_past, v], dim=2, memory_config=_DRAM)
+            new_kv = (k, v) if use_cache else None
+            k_att, v_att, T_kv = k, v, int(k.shape[2])
 
-        T_kv = int(k.shape[2])
-        kr = _repeat_kv(k, B, T_kv)
-        vr = _repeat_kv(v, B, T_kv)
+        kr = _repeat_kv(k_att, B, T_kv)
+        vr = _repeat_kv(v_att, B, T_kv)
 
         attn_weights = ttnn.matmul(
             q, ttnn.permute(kr, (0, 1, 3, 2)), compute_kernel_config=compute_config, memory_config=_DRAM

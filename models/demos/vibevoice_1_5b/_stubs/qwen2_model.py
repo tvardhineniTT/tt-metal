@@ -87,6 +87,8 @@ def build(device, torch_module):
         inputs_embeds=None,
         past_key_values=None,
         use_cache=False,
+        kv_buffers=None,
+        cache_pos=None,
         **kwargs,
     ):
         # VibeVoice feeds precomputed inputs_embeds (speech embeds injected + AR feedback);
@@ -113,9 +115,13 @@ def build(device, torch_module):
             emb = ttnn.embedding(tok_tt, embed_w_tt, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
             x = ttnn.typecast(emb, ttnn.float32)
 
-        past_len = 0
-        if past_key_values is not None:
+        # starting absolute position of this call's tokens
+        if kv_buffers is not None:
+            past_len = int(cache_pos) if (cache_pos is not None and T == 1) else 0
+        elif past_key_values is not None:
             past_len = int(past_key_values[0][0].shape[2])
+        else:
+            past_len = 0
 
         if position_ids is None:
             pos = torch.arange(past_len, past_len + T, dtype=torch.float32).unsqueeze(0).expand(B, T)
@@ -127,6 +133,28 @@ def build(device, torch_module):
         sin = (emb_ang.sin() * attention_scaling).reshape(B, 1, T, head_dim).contiguous()
         cos_t = ttnn.from_torch(cos, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         sin_t = ttnn.from_torch(sin, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+        # ── fixed-capacity KV-cache path (in-place cache, fixed-shape decode) ──────
+        if kv_buffers is not None:
+            C = int(kv_buffers[0][0].shape[2])
+            if T > 1:  # prefill: causal mask over the prompt block; layers fill_cache seq 0
+                m = torch.triu(torch.full((T, T), -1.0e9, dtype=torch.float32), diagonal=1)
+                mask = m.reshape(1, 1, T, T).expand(B, 1, T, T).contiguous()
+            else:  # decode: block the not-yet-written capacity positions (> cache_pos)
+                m = torch.zeros(C, dtype=torch.float32)
+                m[past_len + 1 :] = -1.0e9
+                mask = m.reshape(1, 1, 1, C).expand(B, 1, 1, C).contiguous()
+            mask_t = ttnn.from_torch(mask, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+            h = x
+            for i, layer_forward in enumerate(layer_forwards):
+                h = layer_forward(
+                    h,
+                    position_embeddings=(cos_t, sin_t),
+                    attention_mask=mask_t,
+                    kv_buf=kv_buffers[i],
+                    cache_pos=past_len,
+                )
+            return _rms_norm(h, final_norm_w, final_norm_eps, compute_config)
 
         # Causal mask only for a multi-token block with no cache (prefill / isolated test). A cached
         # decode step is a single query attending over all cached keys, so it needs no mask.

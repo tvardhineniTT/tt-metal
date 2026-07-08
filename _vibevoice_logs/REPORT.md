@@ -564,3 +564,24 @@ diffusion, KV-cache). No regression.
    into `run()`. Optionally add the CQ1 (2CQ) input-staging that `Pipeline` already scaffolds.
 This is the remaining lever for the 31 % host-dispatch idle and is where the real-time headroom is;
 it is a substantial, PCC-gated refactor rather than an incremental edit.
+
+## Manual structural optimize — Step 4: the full trace-enablement refactor (in progress)
+
+Went ahead with the full refactor. Building it as PCC-gated milestones, checkpointing each green.
+
+### Milestone A — fixed-capacity KV-cache (DONE, PCC green)
+Replaced the growing `concat` KV-cache (which allocated a bigger K/V every step → blocks trace)
+with **pre-allocated per-layer `[1, kv_heads, C, head_dim]` buffers written IN PLACE**: `fill_cache`
+seeds the prompt at prefill, `update_cache` writes each decode token at `cache_pos`, and the decode
+step attends over the **full capacity C** with an additive mask that blocks the not-yet-written
+positions (fixed shape, trace-ready). Probed the ops first (`_kv_probe.py`): `fill_cache` preserves
+f32 exactly; `update_cache` re-tilizes the containing 32-row tile in **bf16** (standard for KV, and
+PCC-safe here). Added as a third opt-in mode in `qwen2_decoder_layer`/`qwen2_model` (defaults still
+reproduce the isolated harness byte-for-byte). `run()` allocates the buffers once (C = tile-aligned
+≥ prompt+N+8) and threads `kv_buffers`/`cache_pos`.
+
+**PCC gate — green.** `test_e2e_tts` (N=6/S=5): e2e PCC **0.99988** (vs 0.99990 for the concat
+cache — negligible, from the decode-K/V bf16), token schedule matches HF, all 19 stubs invoked.
+Log `_vibevoice_logs/e2e_fixedkv.log`. The LM decode step is now fixed-shape AND allocation-stable.
+Next: Milestone B (resident fixed-shape vocode/semantic/connector buffers) so nothing allocates
+per frame, then Milestone C (trace the per-frame stages).

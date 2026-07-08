@@ -16,20 +16,22 @@ and is composed entirely of the 19 graduated native TTNN stubs under `_stubs/`:
                     └─(+bias)*scaling─> speech_connector(acoustic) ─┐
   input_ids ─> embed_tokens ─────────────────────────────────────── ├─> inputs_embeds
                                        (speech embeds injected)      ┘
-  qwen2_model(inputs_embeds, use_cache) ─> hidden, KV-cache            # prefill the prompt ONCE
+  qwen2_model(inputs_embeds, kv_buffers) ─> hidden          # prefill the prompt ONCE (fill_cache)
   loop over N diffusion frames:
     hidden[-1] @ Wvalid ─> constrained argmax ─> next token
     hidden[-1] ─(condition)─> [S x vibe_voice_diffusion_head + ddpm]─> acoustic latent
     latent ─(/scaling-bias)─> tokenizer_decoder ─> audio chunk (3200 samp)
     audio chunk ─> vibe_voice_semantic_tokenizer_model(encode) ─> semantic
     speech_connector(latent) + speech_connector(semantic) ─> feedback embed  # self-fed
-    qwen2_model(feedback, past_key_values, use_cache) ─> hidden, KV-cache     # O(1) decode step
+    qwen2_model(feedback, kv_buffers, cache_pos) ─> hidden    # O(1) fixed-shape decode (update_cache)
   waveform = concat(audio chunks)
 
-The LM uses a KV-cache: the prompt is prefilled once, then each step feeds only the single new
-token embed ([1,1,1536]) and attends over the cached K/V. For causal attention the last-position
-hidden state is identical to a full re-sequence, so this is PCC-neutral, turns O(L²) LM work into
-O(L), and gives the per-frame decode step a fixed shape (trace-ready).
+The LM uses a FIXED-CAPACITY KV-cache: per-layer [1,kv_heads,C,head_dim] buffers are pre-allocated
+once; the prompt is prefilled with fill_cache, then each step feeds only the single new token embed
+([1,1,1536]) and writes its K/V in place with update_cache, attending over the full capacity C
+(a mask blocks the not-yet-written positions). Causal attention makes the last-position hidden
+identical to a full re-sequence (PCC-neutral); this turns O(L²) LM work into O(L) and makes the
+per-frame decode step both fixed-shape AND allocation-stable — the prerequisite for tracing.
 
 Contract compliance: the TT hot path is pure TTNN. HF/torch appears only in SETUP
 (processor feature extraction, weight extraction at build, and extracting the DPM-solver's
@@ -179,6 +181,11 @@ class VibeVoiceTTS:
         self.semantic_model = _build("vibe_voice_semantic_tokenizer_model")(device, m.semantic_tokenizer)
         self.decoder = _build("tokenizer_decoder")(device, m.acoustic_tokenizer.decoder)
         self.qwen = _build("qwen2_model")(device, m.language_model)
+        # LM dims for the fixed-capacity KV-cache buffers (allocated per run in run())
+        _lm = m.language_model
+        self.num_layers = int(_lm.config.num_hidden_layers)
+        self.num_kv_heads = int(_lm.config.num_key_value_heads)
+        self.head_dim = int(list(_lm.layers)[0].self_attn.head_dim)
         self.diff_head = _build("vibe_voice_diffusion_head")(device, m.prediction_head)
         self.acoustic_conn = _build("speech_connector")(device, m.acoustic_connector)
         self.semantic_conn = _build("speech_connector")(device, m.semantic_connector)
@@ -320,11 +327,22 @@ class VibeVoiceTTS:
         audio_chunks = []
         diff_count = 0
         step = 0
-        # KV-cache: prefill the prompt ONCE, then every step feeds only the single new token embed
-        # ([1,1,1536]) and attends over the cached K/V. Causal-attention makes the last-position
-        # hidden state identical to the old full-recompute path, so this is PCC-neutral while turning
-        # O(L²) LM work into O(L) and giving the decode step a fixed [1,1,1536] shape (trace-ready).
-        hidden, past = self.qwen(inputs_embeds=embeds, use_cache=True)  # [1,L,1536] device, 28×(k,v)
+        # Fixed-capacity KV-cache: pre-allocate per-layer [1,kv_heads,C,head_dim] buffers ONCE and
+        # write into them in place (fill_cache on prefill, update_cache per decode step). This keeps
+        # the decode step a fixed [1,1,1536] shape AND allocation-stable (no growing concat), which
+        # is the prerequisite for tracing the per-frame step. Causal attention makes the last-
+        # position hidden identical to the full re-sequence, so it stays PCC-neutral.
+        L = int(embeds.shape[1])
+        C = ((L + self.N + 8 + 31) // 32) * 32  # tile-aligned capacity >= max sequence length
+        kv_buffers = [
+            (
+                _tt(torch.zeros(1, self.num_kv_heads, C, self.head_dim), device=self.device),
+                _tt(torch.zeros(1, self.num_kv_heads, C, self.head_dim), device=self.device),
+            )
+            for _ in range(self.num_layers)
+        ]
+        hidden = self.qwen(inputs_embeds=embeds, kv_buffers=kv_buffers)  # prefill (cache_pos=0)
+        cache_pos = L
         while diff_count < self.N and step < self.N + 6:
             Lh = int(hidden.shape[1])
             last2 = ttnn.reshape(ttnn.slice(hidden, [0, Lh - 1, 0], [1, Lh, self.hidden]), [1, self.hidden])
@@ -362,8 +380,9 @@ class VibeVoiceTTS:
                 next_emb = self._embed_ids(torch.tensor([[ntok]]))  # [1,1,1536]
                 if ntok in (tokenizer.speech_end_id, tokenizer.eos_token_id):
                     break
-            # decode step: consume ONLY the new token embed, growing the cache (fixed [1,1,1536] shape)
-            hidden, past = self.qwen(inputs_embeds=next_emb, past_key_values=past, use_cache=True)
+            # decode step: consume ONLY the new token embed; write K/V in place at cache_pos
+            hidden = self.qwen(inputs_embeds=next_emb, kv_buffers=kv_buffers, cache_pos=cache_pos)
+            cache_pos += 1
             step += 1
 
         out["waveform_tt"] = ttnn.concat(audio_chunks, dim=-1, memory_config=_DRAM) if audio_chunks else None
