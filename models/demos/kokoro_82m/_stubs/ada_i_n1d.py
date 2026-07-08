@@ -30,6 +30,7 @@ Computed in float32 for a clean PCC.
 from __future__ import annotations
 
 import ttnn
+from models.demos.kokoro_82m._stubs._lstm_scan import masked_moments
 
 HF_MODEL_ID = "hexgrad/Kokoro-82M"
 
@@ -115,11 +116,15 @@ def build(device, torch_module):
         # Var = E[x^2] - E[x]^2 from SUMS over the true length: x's padding is
         # 0, so `sum(x)` and `sum(x*x)` are exact regardless of tile padding,
         # and we divide by the real T (not the padded 32).
-        n = int(x.shape[-1])
-        inv_n = 1.0 / float(n)
-        mean = ttnn.multiply(ttnn.sum(x, dim=2, keepdim=True), inv_n)  # [B, C, 1]
-        mean_x2 = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=2, keepdim=True), inv_n)
-        var = ttnn.subtract(mean_x2, ttnn.multiply(mean, mean))
+        mv = masked_moments(device, x)  # frame-axis masked mean/var under a fixed-capacity trace
+        if mv is not None:
+            mean, var = mv
+        else:
+            n = int(x.shape[-1])
+            inv_n = 1.0 / float(n)
+            mean = ttnn.multiply(ttnn.sum(x, dim=2, keepdim=True), inv_n)  # [B, C, 1]
+            mean_x2 = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=2, keepdim=True), inv_n)
+            var = ttnn.subtract(mean_x2, ttnn.multiply(mean, mean))
         xc = ttnn.subtract(x, mean)
         norm_x = ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, eps)))
         if norm_w is not None:

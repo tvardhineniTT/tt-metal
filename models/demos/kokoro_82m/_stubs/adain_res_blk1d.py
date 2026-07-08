@@ -33,6 +33,7 @@ from __future__ import annotations
 import math
 
 import ttnn
+from models.demos.kokoro_82m._stubs._lstm_scan import masked_moments, zero_pad_frames
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -84,11 +85,15 @@ def build(device, torch_module):
             # fold the -mean written into padding slots into the variance, a
             # systematic variance-inflation -> output down-scale that drifts the
             # NSF source phase. See ada_i_n1d for the same fix.
-            n = int(x.shape[-1])
-            inv_n = 1.0 / float(n)
-            mean = ttnn.multiply(ttnn.sum(x, dim=2, keepdim=True), inv_n)
-            mean_x2 = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=2, keepdim=True), inv_n)
-            var = ttnn.subtract(mean_x2, ttnn.multiply(mean, mean))
+            mv = masked_moments(device, x)  # frame-axis masked mean/var under a fixed-capacity trace
+            if mv is not None:
+                mean, var = mv
+            else:
+                n = int(x.shape[-1])
+                inv_n = 1.0 / float(n)
+                mean = ttnn.multiply(ttnn.sum(x, dim=2, keepdim=True), inv_n)
+                mean_x2 = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=2, keepdim=True), inv_n)
+                var = ttnn.subtract(mean_x2, ttnn.multiply(mean, mean))
             xc = ttnn.subtract(x, mean)
             nx = ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, eps)))
             nx = ttnn.add(ttnn.multiply(nx, norm_w), norm_b)
@@ -168,7 +173,7 @@ def build(device, torch_module):
         r = conv2(r)
 
         out = ttnn.multiply(ttnn.add(r, x), inv_sqrt2)  # shortcut == x
-        return out
+        return zero_pad_frames(device, out)
 
     return forward
 

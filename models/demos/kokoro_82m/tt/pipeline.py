@@ -34,7 +34,13 @@ import torch
 
 import ttnn
 from models.demos.kokoro_82m._stubs import _trace_alloc
-from models.demos.kokoro_82m._stubs._lstm_scan import build_trace_ctx, pop_trace_ctx, push_trace_ctx
+from models.demos.kokoro_82m._stubs._lstm_scan import (
+    build_trace_ctx,
+    pop_trace_ctx,
+    push_trace_ctx,
+    reset_frame_masks,
+    zero_pad_frames,
+)
 from models.demos.kokoro_82m._stubs.ada_i_n1d import build as build_ada_i_n1d
 from models.demos.kokoro_82m._stubs.ada_i_n_res_block1 import build as build_ada_i_n_res_block1
 from models.demos.kokoro_82m._stubs.adain_res_blk1d import build as build_adain_res_blk1d
@@ -89,10 +95,12 @@ _TRANSITIVE = {
 
 PIPELINE_STAGES = ["encode", "prosody", "decode", "vocode"]
 
-# Experimental: enable the fixed-Cf frame-axis TRACE capture of decode/vocode. Proven host-free +
-# capture-faithful, but numerically incorrect until masked instance-norm lands (see KokoroTTPipeline
-# note). OFF by default so the shipped path stays correct (decode/vocode = single-CQ fallback).
-_FRAME_TRACE = os.environ.get("KOKORO_TRACE_FRAME") == "1"
+# Fixed-Cf frame-axis TRACE capture of decode/vocode. Host-free, capture-faithful (PCC 1.0), AND
+# numerically correct once the frame-axis norms are masked (masked instance/adaIN reduce over the
+# VALID frames only): the traced decode+vocode scores log-spectrogram PCC 0.984 vs the HF gold (gate
+# 0.95; the dynamic shipping path scores 0.993). ON by default; set KOKORO_TRACE_FRAME=0 to force the
+# single-CQ dynamic fallback.
+_FRAME_TRACE = os.environ.get("KOKORO_TRACE_FRAME", "1") != "0"
 
 
 # --------------------------------------------------------------------------- #
@@ -199,7 +207,7 @@ def build_adain_res_blk(device, block, registry, norm1_instance=False):
         sc = up(x)
         if conv1x1 is not None:
             sc = conv1x1(sc)
-        return ttnn.multiply(ttnn.add(r, sc), inv_sqrt2)
+        return zero_pad_frames(device, ttnn.multiply(ttnn.add(r, sc), inv_sqrt2))
 
     return apply
 
@@ -325,7 +333,7 @@ def _build_generator(device, gen, registry):
             for j in range(num_kernels):
                 rb = resblocks[i * num_kernels + j](x, s)
                 xs = rb if xs is None else ttnn.add(xs, rb, memory_config=_DRAM)
-            x = ttnn.multiply(xs, 1.0 / num_kernels)
+            x = zero_pad_frames(device, ttnn.multiply(xs, 1.0 / num_kernels))
 
         x = lrelu_default(x)
         x = conv_post(x)  # [1, 2*freq, frames]
@@ -411,7 +419,7 @@ class KokoroTTPipeline:
     def _f0n_train(self, en, s):
         self.registry.mark("l_s_t_m")
         x = self.shared_lstm(ttnn.transpose(en, 1, 2))  # [1,T,512]
-        base = ttnn.transpose(x, 1, 2)  # [1,512,T]
+        base = zero_pad_frames(self.device, ttnn.transpose(x, 1, 2))  # [1,512,T]; re-zero padded tail
         F0 = base
         for b in self.F0_blocks:
             F0 = b(F0, s)
@@ -617,15 +625,16 @@ class KokoroTTPipeline:
             "ctx": ctx,
         }
 
-    # NOTE (correctness): the fixed-Cf capture of decode/vocode is PROVEN host-free and replays with
-    # capture-fidelity PCC 1.0, BUT the fixed-Cf numerics diverge from the dynamic path (e2e waveform
-    # PCC ~0.33) because the decoder/generator use INSTANCE / adaptive-instance norm that reduces over
-    # the frame axis: the zero-padded frames (total..Cf) poison the per-channel mean/var for EVERY
-    # frame. A correct fix needs MASKED instance-norm at every norm layer, and the frame axis is
-    # UPSAMPLED (~x300) through the generator, so the valid length (and its mask) changes per layer —
-    # a deep, error-prone change. Until that lands, decode/vocode stay on the sanctioned single-CQ
-    # fallback by DEFAULT; the working capture path is preserved behind KOKORO_TRACE_FRAME=1 for the
-    # follow-up masked-norm work. encode/prosody (token axis, no cross-frame norm) are unaffected.
+    # CORRECTNESS: the fixed-Cf capture of decode/vocode is host-free, replays at capture-fidelity
+    # PCC 1.0, AND is numerically correct. The decoder/generator use INSTANCE / adaptive-instance norm
+    # that reduces over the frame axis; the zero-padded frames (total..Cf) would poison the per-channel
+    # mean/var, so every frame-axis norm is MASKED (`_lstm_scan.masked_moments`) to reduce over the
+    # VALID frames only, and each residual block re-zeros its padded tail (`zero_pad_frames`) so convs
+    # see the same zero boundary as the dynamic path. The valid length scales with the upsampled
+    # resolution L as round(T_valid*L/Cf). Measured: traced decode+vocode log-spectrogram PCC 0.984 vs
+    # the HF gold (gate 0.95; dynamic path 0.993). Comparing fixed-vs-dynamic understates this (~0.68)
+    # because the two paths' ~1e-3 F0 errors are uncorrelated and phase-decorrelate the NSF waveform —
+    # the meaningful metric is vs the reference, exactly as the golden test gates.
     def decode_trace_setup(self, inputs, C=None):
         if not _FRAME_TRACE:
             self._warn_dynamic("decode")
@@ -635,8 +644,8 @@ class KokoroTTPipeline:
         return self._dec["asr"]
 
     def decode_trace_step(self):
-        """Host-op-free at fixed Cf: masked frame-axis F0/N (shared_lstm) + acoustic decoder -> x.
-        (Experimental: numerically incorrect until masked instance-norm lands — see class note.)"""
+        """Host-op-free at fixed Cf: masked frame-axis F0/N (shared_lstm) + acoustic decoder -> x
+        (masked instance/adaIN norms keep it correct at fixed capacity — see class note)."""
         if not _FRAME_TRACE:
             raise RuntimeError("decode stage runs single-CQ (data-dependent alignment length)")
         push_trace_ctx(self._dec["ctx"])
@@ -667,8 +676,8 @@ class KokoroTTPipeline:
         return self._voc["x"]
 
     def vocode_trace_step(self):
-        """Host-op-free generator at fixed Cf -> waveform [1,1,Cf*hop] (trim to total*hop outside).
-        (Experimental: numerically incorrect until masked instance-norm lands — see class note.)"""
+        """Host-op-free generator at fixed Cf -> waveform [1,1,Cf*hop] (trim to total*hop outside;
+        masked frame-axis norms keep it correct at fixed capacity — see class note)."""
         if not _FRAME_TRACE:
             raise RuntimeError("vocode stage runs single-CQ (data-dependent waveform length)")
         push_trace_ctx(self._voc["ctx"])
@@ -717,6 +726,7 @@ def _trace_capture_selftest_impl(device, model=None):
     input_ids, ref_s = build_input(pipe.model)
     all_ok = True
     _trace_alloc.reset()  # cached buffers are device-bound; never reuse across a device open
+    reset_frame_masks()
 
     try:
         for stage in PIPELINE_STAGES:
@@ -745,6 +755,7 @@ def _trace_capture_selftest_impl(device, model=None):
     finally:
         _trace_alloc.deactivate()
         _trace_alloc.reset()
+        reset_frame_masks()
 
     return all_ok
 

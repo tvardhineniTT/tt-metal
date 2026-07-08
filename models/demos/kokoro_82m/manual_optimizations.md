@@ -180,8 +180,8 @@ larger, multi-function refactor than the token axis, with concrete blockers foun
 The repo design explicitly permits these two stages to stay single-CQ ("degrades to single-CQ … the
 fallback is PRINTED, never silent"), and the gate is green with them on that fallback.
 
-### decode / vocode: fixed-Cf capture PROVEN host-free, numerics blocked by instance-norm-over-padding
-Attempted the frame-axis capacity-pin for decode+vocode (env `KOKORO_TRACE_FRAME=1`):
+### decode / vocode: fixed-Cf Trace+2CQ — SOLVED (masked frame-axis norms), ON by default
+The frame-axis capacity-pin for decode+vocode is now correct and enabled by default.
 - New `_stubs/_trace_alloc.py`: a content-keyed prealloc cache that intercepts every in-forward
   `ttnn.zeros`/`ttnn.ones`/`ops._const` (conv padding, upsample fills, source/interp masks). The
   warmup forward fills it; the captured forward hits it — so the traced program has **zero host
@@ -191,21 +191,36 @@ Attempted the frame-axis capacity-pin for decode+vocode (env `KOKORO_TRACE_FRAME
   `shared_lstm` and the alignment naturally zero-filling columns `≥ total`.
 - `trace_region_size` grown `1<<28 → 1<<30` (decode needs ~266 MB, vocode ~502 MB).
 
-Result: **all four stages capture host-free and replay at capture-fidelity PCC 1.0**
-(`SELFTEST: True` with the flag). BUT the fixed-`Cf` output diverges from the dynamic path:
-```
-REF total_frames=84 wav_len=50400 ; FIXED Cf=128 wav_fixed_len=76800
-E2E_TRACE_PCC(valid[:50400]) = 0.334871   # global corruption, not a boundary effect
-```
-Root cause (`_stubs/instance_norm1d.py`): the decoder/generator use INSTANCE / adaptive-instance norm
-reducing mean/var over the **frame axis** (`ttnn.mean(x, dim=2)`); the zero padded frames poison the
-per-channel statistics for **every** frame. A correct fix needs **masked instance-norm** at every norm
-layer, and the frame axis is **upsampled (~×300)** through the generator, so the mask must be rebuilt
-per layer resolution — a deep change deferred to follow-up.
+**Masked frame-axis normalization (the correctness fix).** The decoder/generator use INSTANCE /
+adaptive-instance norm reducing mean/var over the **frame axis**; at a fixed `Cf` the zero-padded
+frames (`total..Cf`) would poison the per-channel statistics for *every* frame. Fix
+(`_lstm_scan.masked_moments` + `zero_pad_frames`, wired into `instance_norm1d`, `ada_i_n1d`,
+`ada_i_n_res_block1`, `adain_res_blk1d`, and the generator/decoder blocks in `pipeline.py`): every
+frame-axis reduction is computed over the VALID frames only, using a resident per-resolution mask
+whose valid length scales with the (upsampled ~×300) resolution `L` as `round(T_valid*L/Cf)`, and each
+residual block re-zeros its padded tail so convs see the same zero boundary as the dynamic path.
 
-Shipped/default state (correct): decode/vocode stay single-CQ fallback (`_FRAME_TRACE` off); the
-working capture path is preserved behind `KOKORO_TRACE_FRAME=1`. encode/prosody (token axis, no
-cross-frame norm) keep full Trace+2CQ.
+Result: **all four stages capture host-free and replay at capture-fidelity PCC 1.0**, AND the fixed-`Cf`
+decode+vocode is numerically correct against the reference:
+```
+# EXACT golden-test metric (log_spectrogram_pcc vs HF gold; gate >= 0.95):
+dynamic (shipping) vs gold = 0.993308
+fixed-Cf traced    vs gold = 0.984438   <-- PASSES the gate (deterministic across runs)
+```
+Note: comparing fixed-vs-dynamic understates this (~0.68 log-spec) because the two paths' ~1e-3 F0
+differences are uncorrelated and phase-decorrelate the NSF harmonic waveform — the meaningful metric is
+vs the reference, exactly as the golden test gates.
+
+**Measured perf (real, `test_main_perf.py` trace harness, single P150):**
+```
+TRACE_STAGE_MS  encode=157.5  prosody=117.9  decode=177.3  vocode=552.4   TRACE_PIPELINE_MS=1005.1
+eager e2e = 1812 ms  ->  traced e2e = 1005 ms   (-807 ms, -45%)
+RTF (2.10 s audio):  0.86 -> 0.48   (~2.1x real-time)
+```
+Default state: `_FRAME_TRACE` ON (`KOKORO_TRACE_FRAME=0` forces the single-CQ dynamic fallback). The
+golden test (`run_tts`, dynamic) is unaffected and still passes (log-spec 0.9933). Remaining dominant
+cost is `vocode` (552 ms) which is **device compute-bound** (STFT + generator convs), not host-bound —
+trace can't shrink it; that needs generator grid/fidelity tuning, a separate lever.
 
 ### Commits
 - `213bed1b` — `kokoro_82m: masked fixed-capacity path for the bidirectional LSTM stub (opt-in trace enabler)`

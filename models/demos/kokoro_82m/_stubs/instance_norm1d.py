@@ -22,6 +22,7 @@ Native ttnn: reduce over the L axis with `ttnn.mean`, then normalize with
 from __future__ import annotations
 
 import ttnn
+from models.demos.kokoro_82m._stubs._lstm_scan import masked_moments
 
 HF_MODEL_ID = "coqui/XTTS-v2"
 
@@ -57,9 +58,14 @@ def build(device, torch_module):
         if x.get_dtype() != ttnn.float32:
             x = ttnn.typecast(x, ttnn.float32)
         # x: [B, C, L]; normalize over the last (time) axis per (B, C).
-        mean = ttnn.mean(x, dim=2, keepdim=True)  # [B, C, 1]
-        xc = ttnn.subtract(x, mean)
-        var = ttnn.mean(ttnn.multiply(xc, xc), dim=2, keepdim=True)
+        mv = masked_moments(device, x)  # frame-axis masked mean/var under a fixed-capacity trace
+        if mv is not None:
+            mean, var = mv
+            xc = ttnn.subtract(x, mean)
+        else:
+            mean = ttnn.mean(x, dim=2, keepdim=True)  # [B, C, 1]
+            xc = ttnn.subtract(x, mean)
+            var = ttnn.mean(ttnn.multiply(xc, xc), dim=2, keepdim=True)
         y = ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, eps)))
         if weight is not None:
             y = ttnn.add(ttnn.multiply(y, weight), bias)

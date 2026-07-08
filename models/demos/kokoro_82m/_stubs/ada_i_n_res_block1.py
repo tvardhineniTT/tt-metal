@@ -32,6 +32,7 @@ Native ttnn building blocks (all fp32 for a clean PCC):
 from __future__ import annotations
 
 import ttnn
+from models.demos.kokoro_82m._stubs._lstm_scan import masked_moments, zero_pad_frames
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -72,9 +73,14 @@ def build(device, torch_module):
             b = h.shape[0]
             gamma = ttnn.reshape(ttnn.slice(h, [0, 0], [b, c]), [b, c, 1])
             beta = ttnn.reshape(ttnn.slice(h, [0, c], [b, 2 * c]), [b, c, 1])
-            mean = ttnn.mean(x, dim=2, keepdim=True)
-            xc = ttnn.subtract(x, mean)
-            var = ttnn.mean(ttnn.multiply(xc, xc), dim=2, keepdim=True)
+            mv = masked_moments(device, x)  # frame-axis masked mean/var under a fixed-capacity trace
+            if mv is not None:
+                mean, var = mv
+                xc = ttnn.subtract(x, mean)
+            else:
+                mean = ttnn.mean(x, dim=2, keepdim=True)
+                xc = ttnn.subtract(x, mean)
+                var = ttnn.mean(ttnn.multiply(xc, xc), dim=2, keepdim=True)
             nx = ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, eps)))
             nx = ttnn.add(ttnn.multiply(nx, norm_w), norm_b)
             return ttnn.add(ttnn.multiply(ttnn.add(gamma, 1.0), nx), beta)
@@ -173,7 +179,7 @@ def build(device, torch_module):
             xt = _snake(xt, lyr["a2"], lyr["inv_a2"])
             xt = lyr["c2"](xt)
             x = ttnn.add(xt, x)
-        return x
+        return zero_pad_frames(device, x)
 
     return forward
 

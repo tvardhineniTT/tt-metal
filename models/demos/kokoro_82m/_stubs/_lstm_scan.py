@@ -227,6 +227,68 @@ def _zero_state(device, H):
     return z
 
 
+def active_trace_ctx():
+    """The TraceCtx pushed for the current captured stage, or None (dynamic path)."""
+    return _TRACE_CTX
+
+
+_FRAME_MASK = {}
+
+
+def _frame_mask(device, L, valid_L):
+    """Resident [1,1,L] frame-validity mask (1.0 for the first valid_L frames), built ONCE and
+    cached per (device,L,valid_L). Mirrors _zero_state: the warm-up forward that precedes trace
+    capture creates it OUTSIDE the trace, and the captured forward reuses the resident buffer, so no
+    from_torch fires inside the capture. Read-only, so sharing one buffer across call sites is safe."""
+    key = (id(device), int(L), int(valid_L))
+    m = _FRAME_MASK.get(key)
+    if m is None:
+        import torch
+
+        t = torch.zeros(1, 1, int(L), dtype=torch.float32)
+        t[0, 0, : int(valid_L)] = 1.0
+        m = ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=_DRAM)
+        _FRAME_MASK[key] = m
+    return m
+
+
+def reset_frame_masks():
+    _FRAME_MASK.clear()
+
+
+def zero_pad_frames(device, x):
+    """Zero the padded frames (>= valid_L) of x[B,C,L] when a fixed-capacity TraceCtx is active, so
+    downstream convs see the SAME zero boundary the dynamic (variable-length) path sees. Convs re-add
+    their bias into the padded tail every layer, and it leaks into the valid region through the conv
+    receptive field — re-masking at each block output keeps that leak from accumulating. No-op (returns
+    x unchanged) on the dynamic path."""
+    ctx = _TRACE_CTX
+    if ctx is None:
+        return x
+    L = int(x.shape[-1])
+    valid_L = max(1, min(L, round(ctx.T_valid * L / ctx.C)))
+    return ttnn.multiply(x, _frame_mask(device, L, valid_L))
+
+
+def masked_moments(device, x):
+    """Frame-axis instance-norm mean/var over the VALID frames only, when a fixed-capacity TraceCtx
+    is active. x is [B, C, L] (L = frame axis at this layer's resolution); the valid length scales
+    with the resolution: valid_L = round(T_valid * L / C). Returns (mean, var) [B,C,1] or None (no
+    active ctx -> caller keeps its dynamic full-axis reduction)."""
+    ctx = _TRACE_CTX
+    if ctx is None:
+        return None
+    L = int(x.shape[-1])
+    valid_L = max(1, min(L, round(ctx.T_valid * L / ctx.C)))
+    mask = _frame_mask(device, L, valid_L)  # [1,1,L]
+    inv = 1.0 / float(valid_L)
+    xm = ttnn.multiply(x, mask)
+    mean = ttnn.multiply(ttnn.sum(xm, dim=2, keepdim=True), inv)  # [B,C,1]
+    mean_x2 = ttnn.multiply(ttnn.sum(ttnn.multiply(xm, x), dim=2, keepdim=True), inv)  # sum(mask*x^2)/valid
+    var = ttnn.subtract(mean_x2, ttnn.multiply(mean, mean))
+    return mean, var
+
+
 def _run_dir_trace(device, cc, H, xproj_C, whh_t, ctx, reverse):
     """Fixed-capacity trace scan: xproj_C is ALREADY length C; gate with the resident
     ctx mask and return a full length-C output. No host ops (no tensor creation) in this region."""
