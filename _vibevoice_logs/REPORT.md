@@ -459,3 +459,69 @@ fixed-shape per-frame op sequence to kill eager-dispatch overhead (needs KV-cach
 shape + host argmax handling), and (c) the now-unblocked **automated per-op tuner** (grid/dtype on
 the conv-heavy decode/semantic matmuls). None of these individually reaches real-time; getting
 there needs KV-cache + trace + per-op tuning together.
+
+## Automated per-op tuner — result (1 win, per-op headroom exhausted)
+
+Ran the automated `optimize` tuner on the resident pipeline (`TT_PERF_TRACE=0` to dodge the
+trace-replay teardown crash + shrink the Tracy profile). It profiled the 2-layer coverage window
+at **~30.9 % host-dispatch idle, ~35 % datamove (incl. ~70 ms layout-churn / tilize↔untilize),
+~25 % matmul, ~9 % other compute**, then made **11 kernel attempts**:
+
+| attempt | op | result |
+|---|---|---|
+| BinaryNg (eltwise) ×2 | C++ eltwise | no win (332.9 ms) |
+| Untilize/Tilize/Slice ×4 | layout-churn probes | no win — churn is **structural** to the tap-accumulate conv stubs, not knob-tunable |
+| Matmul 96×1536×8960 / 96×8960×1536 ×4 | C++ matmul variants | no win / worse (446 ms) |
+| **ReduceDeviceOperation** | **fuse manual RMSNorm → native `ttnn.rms_norm`** | **WIN: 332.9 → 328.1 ms (~1.4 %)** ✔ committed `320db27540` |
+
+**Verdict: per-op tuning is exhausted.** The one durable win (native RMSNorm, applied at every one
+of the 28 `qwen2_decoder_layer` call sites) is committed. Every other attempt confirmed empirically
+what Step 1's timing implied: the remaining cost is **structural** — host-dispatch idle (fixed by
+trace+2CQ) and layout-churn/matmuls baked into the eager per-token recompute (fixed by KV-cache +
+re-authoring conv stubs), none reachable by per-op knobs/dtypes/basic kernels. So we stopped the
+tuner and moved to the structural rewrite below.
+
+## Manual structural optimize — Step 2: LM KV-cache (in progress)
+
+**Why.** `VibeVoiceTTS.run()` re-runs the **entire** 28-layer LM over the whole growing `embeds`
+sequence every single step (`hidden = self.qwen(inputs_embeds=embeds)`, then `embeds =
+concat(embeds, feedback)`), i.e. **O(L²)** total LM work for an L-token generation and a *variable*
+LM input shape (which also blocks tracing). A KV-cache makes each decode step consume only the **one
+new** token (fixed shape `[1,1,1536]`), attending over cached K/V — **O(L)** total and trace-ready.
+For causal attention the last position's hidden state is *identical* whether computed from the full
+resequence or from cache, so this is **PCC-neutral by construction** (verified against the e2e gate).
+
+Implemented opt-in (`use_cache`/`past_key_values`) so the isolated per-component PCC harnesses
+(which call the stubs with no cache) are byte-for-byte unchanged.
+
+**What changed (3 files, all opt-in):**
+- `_stubs/qwen2_decoder_layer.py` — `forward(..., past_kv=None, use_cache=False)`: appends the new
+  tokens' post-RoPE K / pre-RoPE V (pre-`repeat_kv`) onto `past_kv`, attends the new queries over the
+  full cached K/V, and returns the updated `(k_all, v_all)` when `use_cache`. Defaults reproduce the
+  original path byte-for-byte.
+- `_stubs/qwen2_model.py` — `forward(..., past_key_values=None, use_cache=False)`: tracks `past_len`,
+  builds RoPE for the new positions only, **omits the causal mask on a single-token decode step**
+  (a lone query attends all cached keys), threads per-layer cache in/out.
+- `tt/pipeline.py::VibeVoiceTTS.run()` — prefill the prompt **once** (`use_cache=True`), then each
+  step feeds only the single new token embed `[1,1,1536]` with `past_key_values` (fixed shape),
+  instead of `concat`-growing `embeds` and re-running the full LM.
+
+**PCC gate — green.** `test_e2e_tts` (N=6/S=5): e2e PCC **0.99990** (was 0.99983), token schedule
+identical to HF, all 19 stubs invoked. Stage PCCs healthy (hidden_last 0.9967, latents 0.9990, audio
+0.9876, semantic/feedback 0.9998). Log `_vibevoice_logs/e2e_kvcache.log`. PCC-neutral, as predicted.
+
+**RTF — modest (~5%), and the per-stage breakdown explains why.** N=39/S=20: **12.36 s → 12.07 s**
+(RTF **0.412× → 0.431×**; per-frame **0.325 → 0.309 s**). Per-frame device-synced micro-timing:
+
+| stage | time | share | KV-cache effect |
+|---|---|---|---|
+| diffusion head ×20 (S steps) | 0.114 s | 37 % | unchanged |
+| acoustic decode (vocode) | 0.084 s | 27 % | unchanged |
+| semantic encode | 0.081 s | 26 % | unchanged |
+| **LM decode step** | **~0.03 s** | ~10 % | **was growing w/ seq → now O(1) constant** |
+
+The LM was only ~10–20 % of per-frame cost, so O(L²)→O(L) only buys ~5 %. But it also **stops RTF
+degrading as the sequence grows** (matters for long utterances) and — the real point — makes the
+decode step **fixed-shape**, so it is now traceable. **The dominant per-frame cost is the 20
+sequential diffusion-head dispatches + vocode + semantic, all eager op-dispatch** (the tuner's 31 %
+host-overhead). That is exactly what **trace+2CQ** removes → Step 3. Log `_vibevoice_logs/bench_kvcache.log`.

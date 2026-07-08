@@ -80,9 +80,26 @@ def build(device, torch_module):
         prepped = tokens.detach().to(torch.int32).contiguous()
         return ttnn.from_torch(prepped, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
-    def forward(input_ids=None, *args, position_ids=None, inputs_embeds=None, **kwargs):
+    def forward(
+        input_ids=None,
+        *args,
+        position_ids=None,
+        inputs_embeds=None,
+        past_key_values=None,
+        use_cache=False,
+        **kwargs,
+    ):
         # VibeVoice feeds precomputed inputs_embeds (speech embeds injected + AR feedback);
         # the isolated PCC test feeds input_ids. Support both; both paths are host-free.
+        #
+        # Optional KV-cache (opt-in, use_cache=True): `past_key_values` is a per-layer list of
+        # (k, v) tensors (pre-`repeat_kv`, `[B, num_kv_heads, T_past, head_dim]`). On a decode step
+        # the caller feeds only the ONE new token embed (T=1); RoPE is built for its absolute
+        # position (past_len) and no causal mask is needed (a single query attends to all cached
+        # keys). Prefill (past_key_values=None, use_cache=True) builds the causal mask exactly as the
+        # legacy path. With the defaults (use_cache=False) the math and the return type are
+        # byte-for-byte identical to the original, so the isolated qwen2_model PCC harness is
+        # unaffected.
         if inputs_embeds is not None:
             x = (
                 inputs_embeds
@@ -96,8 +113,12 @@ def build(device, torch_module):
             emb = ttnn.embedding(tok_tt, embed_w_tt, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
             x = ttnn.typecast(emb, ttnn.float32)
 
+        past_len = 0
+        if past_key_values is not None:
+            past_len = int(past_key_values[0][0].shape[2])
+
         if position_ids is None:
-            pos = torch.arange(T, dtype=torch.float32).unsqueeze(0).expand(B, T)
+            pos = torch.arange(past_len, past_len + T, dtype=torch.float32).unsqueeze(0).expand(B, T)
         else:
             pos = position_ids.float()
         freqs = torch.einsum("bt,d->btd", pos, inv_freq)
@@ -107,15 +128,29 @@ def build(device, torch_module):
         cos_t = ttnn.from_torch(cos, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         sin_t = ttnn.from_torch(sin, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
 
-        causal = torch.triu(torch.full((T, T), -1.0e9, dtype=torch.float32), diagonal=1)
-        causal = causal.reshape(1, 1, T, T).expand(B, 1, T, T).contiguous()
-        causal_t = ttnn.from_torch(causal, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        # Causal mask only for a multi-token block with no cache (prefill / isolated test). A cached
+        # decode step is a single query attending over all cached keys, so it needs no mask.
+        causal_t = None
+        if past_key_values is None and T > 1:
+            causal = torch.triu(torch.full((T, T), -1.0e9, dtype=torch.float32), diagonal=1)
+            causal = causal.reshape(1, 1, T, T).expand(B, 1, T, T).contiguous()
+            causal_t = ttnn.from_torch(causal, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
 
+        new_past = [] if use_cache else None
         h = x
-        for layer_forward in layer_forwards:
-            h = layer_forward(h, position_embeddings=(cos_t, sin_t), attention_mask=causal_t)
+        for i, layer_forward in enumerate(layer_forwards):
+            if use_cache:
+                pkv = past_key_values[i] if past_key_values is not None else None
+                h, kv = layer_forward(
+                    h, position_embeddings=(cos_t, sin_t), attention_mask=causal_t, past_kv=pkv, use_cache=True
+                )
+                new_past.append(kv)
+            else:
+                h = layer_forward(h, position_embeddings=(cos_t, sin_t), attention_mask=causal_t)
 
         h = _rms_norm(h, final_norm_w, final_norm_eps, compute_config)
+        if use_cache:
+            return h, new_past
         return h
 
     return forward

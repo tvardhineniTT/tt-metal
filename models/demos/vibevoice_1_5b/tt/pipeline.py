@@ -16,14 +16,20 @@ and is composed entirely of the 19 graduated native TTNN stubs under `_stubs/`:
                     └─(+bias)*scaling─> speech_connector(acoustic) ─┐
   input_ids ─> embed_tokens ─────────────────────────────────────── ├─> inputs_embeds
                                        (speech embeds injected)      ┘
+  qwen2_model(inputs_embeds, use_cache) ─> hidden, KV-cache            # prefill the prompt ONCE
   loop over N diffusion frames:
-    inputs_embeds ─> qwen2_model ─> hidden ; hidden[-1] @ Wvalid ─> constrained argmax
+    hidden[-1] @ Wvalid ─> constrained argmax ─> next token
     hidden[-1] ─(condition)─> [S x vibe_voice_diffusion_head + ddpm]─> acoustic latent
     latent ─(/scaling-bias)─> tokenizer_decoder ─> audio chunk (3200 samp)
     audio chunk ─> vibe_voice_semantic_tokenizer_model(encode) ─> semantic
-    speech_connector(latent) + speech_connector(semantic) ─> feedback embed
-    inputs_embeds <- concat(inputs_embeds, feedback)          # self-fed
+    speech_connector(latent) + speech_connector(semantic) ─> feedback embed  # self-fed
+    qwen2_model(feedback, past_key_values, use_cache) ─> hidden, KV-cache     # O(1) decode step
   waveform = concat(audio chunks)
+
+The LM uses a KV-cache: the prompt is prefilled once, then each step feeds only the single new
+token embed ([1,1,1536]) and attends over the cached K/V. For causal attention the last-position
+hidden state is identical to a full re-sequence, so this is PCC-neutral, turns O(L²) LM work into
+O(L), and gives the per-frame decode step a fixed shape (trace-ready).
 
 Contract compliance: the TT hot path is pure TTNN. HF/torch appears only in SETUP
 (processor feature extraction, weight extraction at build, and extracting the DPM-solver's
@@ -314,8 +320,12 @@ class VibeVoiceTTS:
         audio_chunks = []
         diff_count = 0
         step = 0
+        # KV-cache: prefill the prompt ONCE, then every step feeds only the single new token embed
+        # ([1,1,1536]) and attends over the cached K/V. Causal-attention makes the last-position
+        # hidden state identical to the old full-recompute path, so this is PCC-neutral while turning
+        # O(L²) LM work into O(L) and giving the decode step a fixed [1,1,1536] shape (trace-ready).
+        hidden, past = self.qwen(inputs_embeds=embeds, use_cache=True)  # [1,L,1536] device, 28×(k,v)
         while diff_count < self.N and step < self.N + 6:
-            hidden = self.qwen(inputs_embeds=embeds)  # [1,L',1536] device
             Lh = int(hidden.shape[1])
             last2 = ttnn.reshape(ttnn.slice(hidden, [0, Lh - 1, 0], [1, Lh, self.hidden]), [1, self.hidden])
             logits4 = ttnn.matmul(last2, Wvalid)  # [1,4]
@@ -344,16 +354,16 @@ class VibeVoiceTTS:
                 latent_tt = ttnn.reshape(latent, [1, 1, self.acoustic_vae])  # [1,1,64] device
                 a_emb = self.acoustic_conn(latent_tt)  # [1,1,1536]
                 s_emb = self.semantic_conn(semantic)  # [1,1,1536]
-                feedback = ttnn.add(a_emb, s_emb)  # [1,1,1536]
+                next_emb = ttnn.add(a_emb, s_emb)  # [1,1,1536] self-fed feedback
                 if collect:
-                    out["feedback"].append(_th(feedback).clone())
-                embeds = ttnn.concat([embeds, feedback], dim=1, memory_config=_DRAM)  # self-fed
+                    out["feedback"].append(_th(next_emb).clone())
                 diff_count += 1
             else:
-                nemb = self._embed_ids(torch.tensor([[ntok]]))
-                embeds = ttnn.concat([embeds, nemb], dim=1, memory_config=_DRAM)
+                next_emb = self._embed_ids(torch.tensor([[ntok]]))  # [1,1,1536]
                 if ntok in (tokenizer.speech_end_id, tokenizer.eos_token_id):
                     break
+            # decode step: consume ONLY the new token embed, growing the cache (fixed [1,1,1536] shape)
+            hidden, past = self.qwen(inputs_embeds=next_emb, past_key_values=past, use_cache=True)
             step += 1
 
         out["waveform_tt"] = ttnn.concat(audio_chunks, dim=-1, memory_config=_DRAM) if audio_chunks else None

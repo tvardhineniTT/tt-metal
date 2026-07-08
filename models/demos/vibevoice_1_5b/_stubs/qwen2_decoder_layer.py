@@ -147,7 +147,19 @@ def build(device, torch_module):
         h = ttnn.mul(gate, up, memory_config=_DRAM)
         return ttnn.matmul(h, down_w, compute_kernel_config=compute_config, memory_config=_DRAM)
 
-    def forward(hidden_states, *args, position_embeddings=None, attention_mask=None, **kwargs):
+    def forward(
+        hidden_states, *args, position_embeddings=None, attention_mask=None, past_kv=None, use_cache=False, **kwargs
+    ):
+        """GQA + RoPE + SwiGLU decoder layer.
+
+        Optional KV-cache (opt-in, `use_cache=True`): the *new* tokens' post-RoPE K and pre-RoPE V
+        are appended to `past_kv=(k_past, v_past)` (both `[B, num_kv_heads, T_past, head_dim]`,
+        pre-`repeat_kv`) and the layer attends the new queries over the full cached K/V. When
+        `use_cache` is truthy the layer additionally returns the updated `(k_all, v_all)`. With the
+        defaults (`past_kv=None`, `use_cache=False`) the math and the return type are byte-for-byte
+        identical to the original full-sequence path, so the isolated per-layer PCC harness is
+        unaffected. RoPE is applied at each token's own absolute position (encoded in the caller's
+        cos/sin), so a cached K stays correct across steps and concatenation is exact."""
         x = _to_ttnn_f32(hidden_states)
         B, T, _ = x.shape
 
@@ -167,11 +179,19 @@ def build(device, torch_module):
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
 
-        k = _repeat_kv(k, B, T)
-        v = _repeat_kv(v, B, T)
+        # KV-cache: append the new tokens' K/V (pre-repeat) onto the running cache.
+        if past_kv is not None:
+            k_past, v_past = past_kv
+            k = ttnn.concat([k_past, k], dim=2, memory_config=_DRAM)
+            v = ttnn.concat([v_past, v], dim=2, memory_config=_DRAM)
+        new_kv = (k, v) if use_cache else None
+
+        T_kv = int(k.shape[2])
+        kr = _repeat_kv(k, B, T_kv)
+        vr = _repeat_kv(v, B, T_kv)
 
         attn_weights = ttnn.matmul(
-            q, ttnn.permute(k, (0, 1, 3, 2)), compute_kernel_config=compute_config, memory_config=_DRAM
+            q, ttnn.permute(kr, (0, 1, 3, 2)), compute_kernel_config=compute_config, memory_config=_DRAM
         )
         attn_weights = ttnn.mul(attn_weights, scaling, memory_config=_DRAM)
         if attention_mask is not None:
@@ -181,7 +201,7 @@ def build(device, torch_module):
                 mask = ttnn.reshape(mask, (mask.shape[0], 1, mask.shape[1], mask.shape[2]))
             attn_weights = ttnn.add(attn_weights, mask, memory_config=_DRAM)
         attn_weights = ttnn.softmax(attn_weights, dim=-1)
-        attn_output = ttnn.matmul(attn_weights, v, compute_kernel_config=compute_config, memory_config=_DRAM)
+        attn_output = ttnn.matmul(attn_weights, vr, compute_kernel_config=compute_config, memory_config=_DRAM)
         attn_output = _merge_heads(attn_output, B, T, num_heads)
         attn_output = _linear(attn_output, o_w, None)
 
@@ -192,6 +212,8 @@ def build(device, torch_module):
         h = _swiglu_mlp(h)
         x = ttnn.add(residual, h, memory_config=_DRAM)
 
+        if use_cache:
+            return x, new_kv
         return x
 
     return forward
