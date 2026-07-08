@@ -676,4 +676,18 @@ Assembled the whole per-frame loop as TWO replayed traces with zero steady-state
 
 **PCC gate — green** (N=6/S=5): traced token schedule == eager; **PCC(traced,eager)=0.999890**,
 **PCC(traced,HF)=0.999877**. The entire generation loop is now traced and numerically faithful.
-Next: measure RTF (traced vs eager) and fold the traced path into `pipeline.run()` as an opt-in.
+
+### Final RTF — traced vs eager (the payoff)
+`_vibevoice_logs/_bench_rtf.py`, N=39 frames / S=20 DDPM steps (5.20 s of 24 kHz audio), on-device,
+best-of-3 after warm-up, both modes timing prefill + the full per-frame generation loop:
+
+    eager   : 7507.8 ms total |  192.5 ms/frame | RTF 1.444
+    traced  : 4525.2 ms total |  116.0 ms/frame | RTF 0.870   (one-time trace capture 931 ms)
+    speedup : 1.66x
+
+**Trace+KV-cache takes VibeVoice-1.5B from RTF 1.44 (slower than real time) to RTF 0.87 (faster
+than real time) on a single p150 Blackhole** — 5.20 s of speech generated in 4.53 s. The win comes
+from eliminating the per-op host dispatch across the ~28-layer decode + diffusion/vocode/semantic
+chain every frame (host-bound → single `execute_trace` dispatch per segment). PCC is preserved
+end-to-end (0.9999 vs eager and vs HF). Remaining headroom: Phase 6 (2CQ input staging) and folding
+the traced path into `pipeline.run()` as the default when a trace region is available.
