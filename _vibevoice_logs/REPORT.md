@@ -583,5 +583,38 @@ reproduce the isolated harness byte-for-byte). `run()` allocates the buffers onc
 **PCC gate — green.** `test_e2e_tts` (N=6/S=5): e2e PCC **0.99988** (vs 0.99990 for the concat
 cache — negligible, from the decode-K/V bf16), token schedule matches HF, all 19 stubs invoked.
 Log `_vibevoice_logs/e2e_fixedkv.log`. The LM decode step is now fixed-shape AND allocation-stable.
-Next: Milestone B (resident fixed-shape vocode/semantic/connector buffers) so nothing allocates
-per frame, then Milestone C (trace the per-frame stages).
+
+### Real-output re-verification (post-KV-cache)
+Regenerated a listenable clip on the current committed code to confirm the pipeline still produces
+real speech after the KV-cache work: `demo_tts --frames 39 --ddpm-steps 20` →
+**124 800 samples = 5.20 s @ 24 kHz** at `/tmp/vibevoice_tt_fixedkv.wav`. Real audio, produced by
+the 19 native TTNN stubs. (e2e runs also gate the TT waveform vs the HF golden at PCC ≈ 0.9999.)
+
+### The trace blocker — root cause and the fix that unblocks it
+Two earlier attempts to wrap a persistent trace around the per-frame loop **hung** with
+"Allocating device buffers is unsafe due to the existence of an active trace." Root cause: a trace
+cannot coexist with ANY eager device allocation in the replay loop. Fixed-capacity KV removed the
+KV growth, but the vocode/semantic/connector/argmax ops still allocated per frame → still hung.
+
+**The unlock (validated in isolation, `_trace_cache_probe.py`):** a captured trace *can* accumulate
+the KV-cache in place across `execute_trace` replays if the write position is a **staged one-hot
+buffer** rather than a Python int / baked index:
+
+    cache = cache*(1 - onehot) + k_new*onehot     # pure elementwise, f32
+    ttnn.copy(new, cache_buf)                      # in-place update of the persistent buffer
+    # per step: copy_host_to_device the staged k_new + onehot, then execute_trace (NO device alloc)
+
+Probe result — writing 3 tokens at rows 0/1/2 via replay: `err = 0.000e+00` on every written row,
+rows ≥ 3 stay zero, **no hang**. This is f32-exact and needs only basic elementwise ops — it avoids
+the sharded decode stack (`paged_update_cache` requires the `nlp_create_qkv_heads_decode` height-
+sharded layout; probed and rejected as too invasive for the graduated stubs). The same staging
+pattern carries the per-step RoPE `cos/sin` and the attention mask into resident buffers.
+
+### The landing plan (PCC-gated milestones)
+* **Phase 1** ✅ fixed-capacity KV-cache (above).
+* **Phase 2** (in progress) traceable LM decode: q/k/v proj + staged-RoPE + one-hot masked-add cache
+  write + masked attention over C + FFN, all in ONE trace; validate LM-decode PCC vs eager.
+* **Phase 3** resident + traced post-LM chain (diffusion → vocode → semantic → connectors).
+* **Phase 4** allocation-free audio accumulation (write each frame into a fixed waveform buffer).
+* **Phase 5** assemble the zero-alloc resident per-frame loop into `run()`; e2e PCC gate + RTF.
+* **Phase 6** 2CQ input staging on CQ1 overlapping CQ0 compute; final RTF + commit.
