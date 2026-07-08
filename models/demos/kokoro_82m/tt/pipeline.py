@@ -495,7 +495,12 @@ class KokoroTTPipeline:
         from models.demos.kokoro_82m._stubs.albert_embeddings import build as _be
 
         self._enc_emb_fwd = _be(self.device, self.model.bert.embeddings)
-        self._enc_emb_buf = self._enc_emb_fwd(padded)  # persistent [1, C, 768]
+        self._enc_emb_buf = self._enc_emb_fwd(padded)  # persistent [1, C, 768] (trace input buffer)
+        # host-side mirror for the 2CQ path (same shape/dtype/layout) — write_inputs restages it on cq1
+        # to overlap the next utterance's embedding upload with the traced transformer on cq0.
+        self._enc_emb_host = ttnn.from_torch(
+            ttnn.to_torch(self._enc_emb_buf), dtype=self._enc_emb_buf.get_dtype(), layout=ttnn.TILE_LAYOUT
+        )
         return self._enc_emb_buf
 
     def encode_trace_step(self):
@@ -503,12 +508,11 @@ class KokoroTTPipeline:
         the resident embedding buffer (pure ttnn, no from_torch / no host build)."""
         return self.bert_fwd_transformer(self._enc_emb_buf)
 
-    def encode_write_inputs(self, next_input_ids):
-        """Stage the next prompt's embedding on the (host) side for the 2CQ path.
-        Kokoro `encode` is one-shot (not AR), so this refreshes the resident
-        embedding buffer for the next utterance."""
-        self._enc_emb_buf = self.encode_trace_setup(next_input_ids, C=getattr(self, "_enc_C", None))
-        return self._enc_emb_buf
+    def encode_write_inputs(self):
+        """Stage the next utterance's embedding into the resident buffer on CQ1 (overlaps the upload
+        with the traced compute on CQ0). No-arg (the trace harness calls write() with no args); its
+        presence flips the encode stage into the 2CQ path. Kokoro encode is one-shot (not AR)."""
+        ttnn.copy_host_to_device_tensor(self._enc_emb_host, self._enc_emb_buf, cq_id=1)
 
     @property
     def bert_fwd_transformer(self):
