@@ -23,6 +23,7 @@ since groups == channels):
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -53,6 +54,7 @@ def build(device, torch_module):
 
     taps = [_row(w[:, 0, tap]) for tap in range(kernel_size)]
     bias_row = _row(b) if b is not None else None
+    _zc: dict = {}  # cached causal zero-pad buffers (trace-capture safe)
 
     def _to_f32(t):
         return ttnn.typecast(t, ttnn.float32) if t.get_dtype() != ttnn.float32 else t
@@ -63,10 +65,10 @@ def build(device, torch_module):
         B, T, C = x_tc.shape
         pieces = []
         if pad_l:
-            pieces.append(ttnn.zeros((B, pad_l, C), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device))
+            pieces.append(cached_zeros(_zc, (B, pad_l, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
         pieces.append(x_tc)
         if pad_r:
-            pieces.append(ttnn.zeros((B, pad_r, C), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device))
+            pieces.append(cached_zeros(_zc, (B, pad_r, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
         return ttnn.concat(pieces, dim=1, memory_config=_DRAM)
 
     def forward(x, *args, **kwargs):

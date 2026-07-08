@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 _TILE = ttnn.TILE_LAYOUT
@@ -54,6 +55,7 @@ def build(device, torch_module):
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
+    _zc: dict = {}  # cached zero-pad buffer (odd freq_dim); trace-capture safe
 
     def forward(t, *args, **kwargs):
         if t.get_dtype() != ttnn.float32:
@@ -65,7 +67,7 @@ def build(device, torch_module):
         sin = ttnn.sin(outer, memory_config=_DRAM)
         emb = ttnn.concat([cos, sin], dim=-1, memory_config=_DRAM)  # [N, freq_dim]
         if freq_dim % 2:
-            pad = ttnn.zeros((n, 1), dtype=ttnn.float32, layout=_TILE, device=device)
+            pad = cached_zeros(_zc, (n, 1), ttnn.float32, _TILE, device)
             emb = ttnn.concat([emb, pad], dim=-1, memory_config=_DRAM)
 
         h = ttnn.matmul(emb, w1_t, compute_kernel_config=compute_config, memory_config=_DRAM)

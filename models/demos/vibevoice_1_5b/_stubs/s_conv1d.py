@@ -24,6 +24,7 @@ the padded tensor to the child.
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 from models.demos.vibevoice_1_5b._stubs.norm_conv1d import build as _build_norm_conv1d
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -45,6 +46,7 @@ def build(device, torch_module):
 
     # Compose the graduated child stub for the (unpadded) NormConv1d.
     conv_forward = _build_norm_conv1d(device, s.conv)
+    _zc: dict = {}  # cached causal zero-pad buffers (trace-capture safe)
 
     def forward(x, *args, **kwargs):
         # x: [1, C_in, T] channels-first.
@@ -56,14 +58,10 @@ def build(device, torch_module):
             C_in = int(x.shape[1])
             pieces = []
             if pad_left > 0:
-                pieces.append(
-                    ttnn.zeros((B, C_in, pad_left), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-                )
+                pieces.append(cached_zeros(_zc, (B, C_in, pad_left), ttnn.float32, ttnn.TILE_LAYOUT, device))
             pieces.append(x)
             if pad_right > 0:
-                pieces.append(
-                    ttnn.zeros((B, C_in, pad_right), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-                )
+                pieces.append(cached_zeros(_zc, (B, C_in, pad_right), ttnn.float32, ttnn.TILE_LAYOUT, device))
             x = ttnn.concat(pieces, dim=2, memory_config=_DRAM)  # pad on the time axis (channels-first)
 
         return conv_forward(x)  # norm_conv1d child: [1, C_in, T_pad] -> [1, C_out, T_out]

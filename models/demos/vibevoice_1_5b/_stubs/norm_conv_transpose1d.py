@@ -26,6 +26,7 @@ output_padding=0, dilation=1 case of the standard ConvTranspose1d formula).
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 _ROW_MAJOR = ttnn.ROW_MAJOR_LAYOUT
@@ -67,6 +68,8 @@ def build(device, torch_module):
             device=device,
         )
 
+    _zc: dict = {}  # cached zero blocks (dilation + causal pad); trace-capture safe
+
     def _dilate_time(x_tc_rm, T_in, C):
         # x_tc_rm: [1, T_in, C] row-major -> interleave (stride-1) zero rows
         # after every time step, then drop the trailing (stride-1) zeros so
@@ -74,7 +77,7 @@ def build(device, torch_module):
         if stride == 1:
             return x_tc_rm
         x_exp = ttnn.reshape(x_tc_rm, (1, T_in, 1, C))
-        zeros_block = ttnn.zeros((1, T_in, stride - 1, C), dtype=ttnn.float32, layout=_ROW_MAJOR, device=device)
+        zeros_block = cached_zeros(_zc, (1, T_in, stride - 1, C), ttnn.float32, _ROW_MAJOR, device)
         interleaved = ttnn.concat([x_exp, zeros_block], dim=2, memory_config=_DRAM)  # [1, T_in, stride, C]
         flat = ttnn.reshape(interleaved, (1, T_in * stride, C))
         return ttnn.slice(flat, [0, 0, 0], [1, (T_in - 1) * stride + 1, C])
@@ -84,10 +87,10 @@ def build(device, torch_module):
             return x_tc_rm
         pieces = []
         if pad_l:
-            pieces.append(ttnn.zeros((1, pad_l, C), dtype=ttnn.float32, layout=_ROW_MAJOR, device=device))
+            pieces.append(cached_zeros(_zc, (1, pad_l, C), ttnn.float32, _ROW_MAJOR, device))
         pieces.append(x_tc_rm)
         if pad_r:
-            pieces.append(ttnn.zeros((1, pad_r, C), dtype=ttnn.float32, layout=_ROW_MAJOR, device=device))
+            pieces.append(cached_zeros(_zc, (1, pad_r, C), ttnn.float32, _ROW_MAJOR, device))
         return ttnn.concat(pieces, dim=1, memory_config=_DRAM)
 
     def forward(x, *args, **kwargs):

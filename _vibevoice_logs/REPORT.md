@@ -636,5 +636,26 @@ loop). Result vs the committed eager `update_cache` decode:
 
 No hang. This is the same replay-with-in-place-cache pattern that hung twice before — it now works
 because the loop does zero device allocation. The LM decode (the token-serial part of the frame)
-is trace-ready. Next: Phase 3 makes the post-LM compute chain (diffusion → vocode → semantic →
-connectors) resident + traced so the whole per-frame step replays with no allocation.
+is trace-ready.
+
+### Phase 3 — traceable post-LM chain (DONE, PCC green)
+Target: capture the WHOLE post-LM per-frame compute as one trace —
+`cond,noise -> [S-step diffusion loop] -> latent -> vocode(decoder) -> semantic(encoder) ->
+acoustic/semantic connectors -> feedback`. First capture attempt hit a real `TT_FATAL`
+("Writes are not supported during trace capture") at `s_conv1d.py`: the conv stubs build their
+causal padding by calling `ttnn.zeros(...)` INSIDE `forward`, and `ttnn.zeros` host-writes to
+zero-fill — illegal mid-capture.
+
+Fix (numerics-neutral): a shared `_stubs/_trace_pad.py::cached_zeros(cache, shape, ...)` that
+creates each constant zero-pad block ONCE (on the eager warm-up call, before capture) and reuses
+the resident tensor thereafter. Routed the five post-LM-path stubs that pad in `forward` through
+it: `s_conv1d`, `convlayer`, `norm_conv_transpose1d` (decoder), `tokenizer_encoder` strided conv
+(semantic), `timestep_embedder` (diffusion head). The value is always zero → PCC unchanged; the
+only effect is `forward` is host-op-free after warm-up so the padded conv captures into a trace.
+
+**PCC gate — green** (`_vibevoice_logs/_trace_post_probe.py`): the full chain captured ONCE and
+replayed for 3 distinct (cond,noise) pairs via resident cond/noise buffers (host->device stage +
+`execute_trace`, no device alloc): PCC feedback = **1.000000**, audio = **1.000000** every rep,
+no hang. Both trace-heavy halves of the per-frame step (LM decode + post-LM compute) are now
+proven trace-ready. Next: Phase 4 (accumulate each frame's audio into a fixed waveform buffer with
+no allocation) and Phase 5 (assemble the zero-alloc resident loop into `run()`; e2e PCC + RTF).

@@ -30,6 +30,7 @@ padded length divides evenly into `stride`-sized frames
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 from models.demos.vibevoice_1_5b._stubs.block1_d import build as _build_block1d
 from models.demos.vibevoice_1_5b._stubs.s_conv1d import build as _build_s_conv1d
 
@@ -80,6 +81,7 @@ def _build_strided_s_conv1d(device, sconv):
             layout=_TILE,
             device=device,
         )
+    _zc: dict = {}  # cached causal zero-pad buffers (trace-capture safe)
 
     def forward(x, *args, **kwargs):
         # x: [1, C_in, T] channels-first -> [1, T, C_in]
@@ -93,10 +95,10 @@ def _build_strided_s_conv1d(device, sconv):
 
         pieces = []
         if pad_left > 0:
-            pieces.append(ttnn.zeros((1, pad_left, c_in), dtype=ttnn.float32, layout=_TILE, device=device))
+            pieces.append(cached_zeros(_zc, (1, pad_left, c_in), ttnn.float32, _TILE, device))
         pieces.append(x_tc)
         if pad_right > 0:
-            pieces.append(ttnn.zeros((1, pad_right, c_in), dtype=ttnn.float32, layout=_TILE, device=device))
+            pieces.append(cached_zeros(_zc, (1, pad_right, c_in), ttnn.float32, _TILE, device))
         x_pad = ttnn.concat(pieces, dim=1, memory_config=_DRAM) if (pad_left or pad_right) else x_tc
 
         Lp = int(x_pad.shape[1])
