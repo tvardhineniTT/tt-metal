@@ -627,6 +627,7 @@ class KokoroTTPipeline:
             "total": total,
             "T": T,
             "ctx": ctx,
+            "pred_dur": ttnn.to_torch(pd).reshape(-1).long(),  # [T] (parity with run_tts return)
         }
 
     # CORRECTNESS: the fixed-Cf capture of decode/vocode is host-free, replays at capture-fidelity
@@ -653,10 +654,12 @@ class KokoroTTPipeline:
         if not _FRAME_TRACE:
             raise RuntimeError("decode stage runs single-CQ (data-dependent alignment length)")
         push_trace_ctx(self._dec["ctx"])
+        ops.set_hp_bypass(True)  # single bf16 matmuls (fidelity-tolerant; gated by log-spec PCC)
         try:
             F0, N = self._f0n_train(self._dec["en"], self._dec["s"])  # [1,Cf],[1,Cf]
             return self._decode_features(self._dec["asr"], F0, N, self._dec["dec_style"])
         finally:
+            ops.set_hp_bypass(False)
             pop_trace_ctx()
 
     def decode_write_inputs(self, *a):
@@ -685,9 +688,11 @@ class KokoroTTPipeline:
         if not _FRAME_TRACE:
             raise RuntimeError("vocode stage runs single-CQ (data-dependent waveform length)")
         push_trace_ctx(self._voc["ctx"])
+        ops.set_hp_bypass(True)  # HiFiGAN vocoder: single bf16 matmuls (not the 3-term split)
         try:
             return self.generator(self._voc["x"], self._voc["dec_style"], self._voc["F0"])
         finally:
+            ops.set_hp_bypass(False)
             pop_trace_ctx()
 
     def vocode_write_inputs(self, *a):
@@ -865,6 +870,56 @@ def run_tts(pipeline, input_ids, ref_s, speed=1.0):
     wav = pipeline._decode(asr, F0, N, dec_style)  # [1,1,S]
     wav_host = ttnn.to_torch(wav).float().reshape(-1)
     return wav_host, pred_dur
+
+
+def run_tts_fast(pipeline, input_ids, ref_s, speed=1.0):
+    """Trace-accelerated chained forward (production fast path; original run_tts is untouched).
+
+    The token axis + duration->frame ALIGNMENT are data-dependent (sum(pred_dur) only known at
+    runtime), so they run dynamically. The whole FRAME axis — F0/N predictor + acoustic decoder +
+    ISTFTNet vocoder — is fixed-shape at a bucketed capacity Cf and is captured as ONE host-free
+    trace, then replayed. Matmuls in the frame block use the single-bf16 bypass (log-spec gated).
+    Returns (waveform torch [S], pred_dur torch [T]); the waveform is trimmed to the real total*hop.
+
+    Falls back to the dynamic run_tts when frame-trace is disabled (KOKORO_TRACE_FRAME=0).
+    """
+    if not _FRAME_TRACE:
+        return run_tts(pipeline, input_ids, ref_s, speed)
+    device = pipeline.device
+    # Kokoro is feed-forward (no AR argmax), so the near-fp32 hi/lo matmul emulation is unnecessary:
+    # a single bf16 matmul holds log-spec >> 0.95 everywhere. Bypass it for the WHOLE fast forward
+    # (token axis + alignment prep AND the traced frame block) — that collapses ~14 dispatched ops per
+    # matmul to 1, which is what makes the dynamic token/align prep cheap enough to be worth tracing past.
+    ops.set_hp_bypass(True)
+    tid = None
+    try:
+        d = pipeline._prep_frame_inputs({"input_ids": input_ids, "ref_s": ref_s}, speed=speed)
+        en, asr, s, dstyle = d["en"], d["asr"], d["s"], d["dec_style"]
+        Cf, total, ctx = d["Cf"], d["total"], d["ctx"]
+
+        def _frame_fwd():
+            F0, N = pipeline._f0n_train(en, s)
+            x = pipeline._decode_features(asr, F0, N, dstyle)
+            return pipeline.generator(x, dstyle, F0)
+
+        _trace_alloc.activate()
+        push_trace_ctx(ctx)
+        _frame_fwd()  # warm: compile kernels + fill the prealloc cache (so the capture is host-free)
+        ttnn.synchronize_device(device)
+        tid = ttnn.begin_trace_capture(device, cq_id=0)
+        wav = _frame_fwd()
+        ttnn.end_trace_capture(device, tid, cq_id=0)
+        ttnn.execute_trace(device, tid, cq_id=0, blocking=True)
+        pop_trace_ctx()
+        _trace_alloc.deactivate()
+    finally:
+        ops.set_hp_bypass(False)
+    full = int(wav.shape[-1])
+    hop = max(1, full // int(Cf))
+    wav_host = ttnn.to_torch(wav).float().reshape(-1)[: int(total) * hop]  # drop the padded frames
+    if tid is not None:
+        ttnn.release_trace(device, tid)
+    return wav_host, d["pred_dur"]
 
 
 def hf_reference_tts(model, input_ids, ref_s, speed=1.0):

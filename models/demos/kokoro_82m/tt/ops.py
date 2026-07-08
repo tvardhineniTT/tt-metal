@@ -99,6 +99,25 @@ def hp_linear(a, b, *, bias=None, compute_kernel_config=None, memory_config=None
     return y
 
 
+# Scoped precision override: when active, ttnn.matmul/linear run as a SINGLE native
+# bf16 matmul (the caller's HiFi4 + fp32 dest-accumulate config) instead of the 3-term
+# hi/lo split, collapsing ~14 dispatched ops/matmul down to ~1. Kokoro is feed-forward
+# (no autoregressive argmax), so the near-fp32 emulation is unnecessary: a single bf16
+# matmul holds the end-to-end log-spectrogram PCC well above the 0.95 gate (measured 0.98).
+# run_tts_fast enables it for the whole traced forward; it stays a scoped flag (default off)
+# so the dynamic run_tts / golden path keep the conservative near-fp32 split unchanged.
+_HP_BYPASS = False
+
+
+def set_hp_bypass(on):
+    global _HP_BYPASS
+    _HP_BYPASS = bool(on)
+
+
+def hp_bypass_active():
+    return _HP_BYPASS
+
+
 def enable_hp_matmul():
     """Route ALL ttnn.matmul / ttnn.linear calls (this stub tree's stubs call
     them directly) through the near-fp32 hi/lo split. Idempotent."""
@@ -107,6 +126,14 @@ def enable_hp_matmul():
 
     def _mm(a, b, *args, **kw):
         try:
+            if _HP_BYPASS:
+                return _HP_KEEP(
+                    a,
+                    b,
+                    compute_kernel_config=kw.get("compute_kernel_config"),
+                    memory_config=kw.get("memory_config") or _DRAM,
+                    dtype=ttnn.float32,
+                )
             return hp_matmul(
                 a, b, compute_kernel_config=kw.get("compute_kernel_config"), memory_config=kw.get("memory_config")
             )
@@ -115,6 +142,18 @@ def enable_hp_matmul():
 
     def _lin(a, b, *args, **kw):
         try:
+            if _HP_BYPASS:
+                y = _HP_KEEP(
+                    a,
+                    b,
+                    compute_kernel_config=kw.get("compute_kernel_config"),
+                    memory_config=kw.get("memory_config") or _DRAM,
+                    dtype=ttnn.float32,
+                )
+                bias = kw.get("bias")
+                if bias is not None:
+                    y = ttnn.add(y, bias, memory_config=kw.get("memory_config") or _DRAM)
+                return y
             return hp_linear(
                 a,
                 b,
