@@ -1,0 +1,368 @@
+# VibeVoice-1.5B bring-up on P150 — run & experience notes
+
+Host `sjc-snva-tp101` · Repo `/local/ttuser/teja/tt-metal` · Branch `tvardhineni/models_bringup`
+Tool: `scripts/tt_hw_planner` (automated HuggingFace → TTNN bring-up).
+
+---
+
+## Model details
+
+- **Model:** `microsoft/VibeVoice-1.5B` — open-source **Text-to-Speech**.
+- **Size:** 2.70 B params, 5.41 GB weights (bf16).
+- **Architecture:** a **Qwen2.5-1.5B** language-model backbone + an acoustic/semantic
+  tokenizer + a diffusion speech head. The LM half is standard; the tokenizer + diffusion
+  half is the novel part.
+- **Family status in the tool:** `model_type='vibevoice'` is **not a known arch** → treated as
+  a **new family**, and it does **not** load through plain `AutoModel` (custom modeling code).
+
+---
+
+## Hardware choice
+
+- **Chip:** a single **Tenstorrent P150** (`p150a`, Blackhole, 32 GB). It's the only device on
+  the box (`/dev/tenstorrent/0`), so the mesh is one chip.
+- **How we expressed it to the tool:** `--box QB2 --mesh 1,1`.
+  The tool has no dedicated single-P150 entry; `QB2` is its **Blackhole** box (32 GB/chip) that
+  supports the **`(1,1)` single-chip** shape — so `QB2 @ 1,1` *is* exactly one P150.
+- **Why it's enough:** the `plan` fit-check says VibeVoice on Blackhole uses only ~2.35 GB of
+  ~28.6 GB usable → **FITS comfortably (26 GB headroom)**. No need for more chips.
+  (The tool's headline pick was `N150`, but that's a Wormhole box we don't physically have.)
+
+### Closest template
+`models/demos/qwen3_tts/` — the Qwen-family TTS scaffold. Chosen because VibeVoice's backbone
+**is Qwen2.5**, so it reuses the LLM building blocks the tool already supports and gives the
+right speech `demo/ tt/ tests/` layout instead of starting from nothing.
+
+### Performance target
+- **Correctness first:** each component must match the HF reference at **PCC ≥ 0.99**
+  (≥ 0.95 end-to-end) before it counts as "graduated" — that's the bring-up goal.
+- **Speed after:** the later `optimize` stage drives the working pipeline toward the
+  **Blackhole hardware roofline** (grid → dtype → kernels), keeping only verified speedups.
+  For a TTS model the practical aim is **generating audio at/above real-time** on the single
+  P150. (Bring-up must finish first; optimize is step after.)
+
+---
+
+## The run
+
+- **Started:** ~**6:05 PM** (local), launched inside a tmux session so it survives disconnects.
+- **Command:**
+  ```
+  python -m scripts.tt_hw_planner auto-up microsoft/VibeVoice-1.5B --box QB2 --mesh 1,1
+  ```
+- **Follow it:** `tail -f _vibevoice_logs/latest.log`  or  `tmux attach -t vibevoice`.
+
+## What it's doing / how the run has gone
+
+- **Planning was clean:** recognized the model as TTS, confirmed the Blackhole fit, matched the
+  Qwen-TTS template, and reported the **Qwen LLM blocks as drop-in (9 ready / 0 missing)** with
+  all kernel/shape/TP constraints passing.
+- **New-family onboarding:** since VibeVoice won't load via `AutoModel`, the tool synthesized a
+  reference loader to walk the module tree — the expected path for an unknown architecture.
+- **Input capture was partial:** it captured **real HF inputs for 3 of 19 components**. The
+  audio side didn't capture cleanly (the generic driver guessed image-shaped inputs, and the
+  custom tokenizer didn't convert during capture), so the remaining components fall back to
+  synthesized inputs for their correctness tests — lower confidence on the audio/diffusion
+  pieces than on the LLM pieces.
+- **Now in the bring-up loop:** the Claude agent is porting components one at a time
+  (currently the first component), PCC-testing each on the P150 and graduating the ones that
+  match. Nothing has stopped or errored out the run.
+
+## What we changed
+- Created `_vibevoice_logs/` (logs only) and started tmux session `vibevoice`.
+- **No source-code edits** — the tool generates the `models/demos/.../VibeVoice-1.5B/` demo
+  folder itself as it runs.
+
+---
+
+## Progress updates
+
+- **~6:38 PM — first component graduated.** `block1_d` passed its on-device PCC test →
+  **1/25 components on device, 24 to go.** Confirms the loop and the P150 device path work
+  end-to-end. Scope note from planning: 25 discovered components (~1001 leaves) spanning the
+  acoustic + semantic tokenizers, the Qwen LM, and the diffusion head; 19 are NEW ports.
+- **~6:44 PM — 2nd component graduated.** `convlayer` passed on-device PCC →
+  **2/25 on device, 23 to go.**
+- **~6:48 PM — 3rd component graduated.** `f_f_n` (feed-forward) passed →
+  **3/25 on device, 22 to go.** Cadence has picked up (~3–5 min per component now that the
+  first-component scaffolding is established).
+- **~6:52 PM — 4th component graduated.** `feed_forward_network` passed →
+  **4/25 on device, 21 to go.** Still zero failures/decompositions.
+- **~6:58 PM — 5th component graduated.** `final_layer` passed →
+  **5/25 on device, 20 to go** (~19 min elapsed, clean streak continues).
+- **~7:02 PM — 6th component graduated.** `head_layer` passed →
+  **6/25 on device, 19 to go** (~23 min elapsed). 6-for-6, no failures.
+- **~7:08 PM — 7th component graduated.** `norm_conv1d` passed →
+  **7/25 on device, 18 to go** (~29 min elapsed). Notable: this is one of the **Conv1d
+  variants the planner flagged as risky** (not covered by existing REUSE/ADAPT) — graduated
+  cleanly anyway.
+- **~7:14 PM — 8th component graduated.** `norm_conv_transpose1d` passed →
+  **8/25 on device, 17 to go** (~35 min elapsed). The transpose-conv sibling of #7 — the
+  flagged Conv1d/ConvTranspose1d family is porting well, not falling back to CPU.
+- **~7:19 PM — first snag (auto-recovered).** The agent on **`qwen2_decoder_layer`** (the big
+  Qwen LM block, repeated 28×) ran ~60 min / 171 tool calls without completing, so the
+  **cc-watchdog killed the wedged agent (`consecutive=1/2`) and retried** the same component.
+  Not a failure — the built-in recovery path; graduations hold at **8/25**. Expected, since
+  this is a far heavier component than the small conv/FFN pieces cleared so far.
+- **~7:24 PM — 9th component graduated (the big one).** On the retry, **`qwen2_decoder_layer`**
+  passed on-device PCC → **9/25 on device, 16 to go** (~45 min elapsed). Most significant win
+  so far: it's the Qwen LM block reused **28×** in the backbone, and it recovered cleanly right
+  after the watchdog wedge. The core LM compute is now native.
+- **~8:13 PM — 10th component graduated (the long pole).** `qwen2_model` passed →
+  **10/25 on device, 15 to go** (~94 min elapsed). This is the full Qwen2.5 backbone
+  (embedding + all 28 decoder layers + norm + LM head) running natively at PCC ≥ 0.99 — the
+  single heaviest component. It alone took ~49 min because each PCC attempt compiles+runs the
+  whole LM on device. The entire language-model half of VibeVoice is now on the P150.
+
+---
+
+## Run ended — auto-up INCOMPLETE (exit 0), ~8:19 PM
+
+- **Result: 10/25 graduated** (native, PCC-verified). Counting the **6 REUSE** modules that
+  already map to existing tt code, the **compute split is 16/25 on device (64%), 9/25 on CPU
+  (36%)**.  Breakdown: `REUSE=6 · NEW-native=10 · NEW-fallback(CPU)=9`.
+- **What's native vs. not:** the **entire language-model half is on device**. The **9 still on
+  CPU are the audio/diffusion side** — acoustic/semantic tokenizer models, connectors, and the
+  diffusion head — i.e. exactly the components that had the **capture gap** (tested on
+  synthesized inputs, not real activations).
+- **Why it stopped:** the final component's agent wedged twice consecutively
+  (`cc-watchdog … consecutive=2/2 → abandoning`), so the cc round ended and auto-up reported
+  **INCOMPLETE — iteration budget capped**. Normal stopping point, not a crash (exit 0).
+- **Work preserved:** overlay captured (**103 LLM deltas**); worktree kept at
+  `/tmp/tt_hw_planner_microsoft_VibeVoice-1.5B_1783465526`; full report at
+  `…/models/demos/vibevoice_1_5b/RUN_REPORT.md`.
+
+### Next step
+Resume the remaining 9 with `promote` (graduated components are skipped):
+```
+python -m scripts.tt_hw_planner promote microsoft/VibeVoice-1.5B --box QB2 --mesh 1,1
+```
+Recommended first: fix capture so the audio components get **real** inputs (acoustic dim 64 /
+semantic 128 / LM hidden 1536) instead of synthesized — that directly attacks why those 9 kept
+wedging. Then `emit-e2e` once they graduate, then `optimize`.
+
+---
+
+## Capture fix — custom VibeVoice driver (what I did, ~8:20–8:45 PM)
+
+**Goal:** the 9 not-graduated components are all on the audio side (acoustic/semantic
+tokenizers, connectors, diffusion head). They kept failing partly because capture only got
+**real inputs for 3/19** — the generic capture driver assumed a *vision* model (fed image-shaped
+`pixel_values` into the audio stack) and couldn't build VibeVoice's fiddly speech-mask forward,
+so those components were PCC-tested on **synthesized** inputs.
+
+**What I investigated:**
+- The tool's capture framework (`capture_drivers.py`, `auto_capture_driver_onboard.py`): a fix
+  is a small file in `scripts/tt_hw_planner/learned_drivers/` exposing `driver(model)`, matched
+  by model class name, that just has to run a forward so capture hooks fire.
+- VibeVoice's real modeling source (`vibevoice/modular/modeling_vibevoice.py`): top class is
+  **`VibeVoiceForConditionalGeneration`**, with audio sub-stacks under `.model` —
+  `acoustic_tokenizer`, `semantic_tokenizer`, `acoustic_connector`, `semantic_connector`,
+  `prediction_head`. The monolithic training `forward` needs mutually-consistent speech
+  tensors + masks (the exact thing the generic driver couldn't synthesize).
+- How the tool loads VibeVoice: a synthesized `tests/pcc/_reference_loader.py` (handles the
+  transformers-vs-pip double-registration and the meta-tensor `from_pretrained` issue).
+
+**What I wrote:** `scripts/tt_hw_planner/learned_drivers/vibevoiceforconditionalgeneration.py`
+— a driver that exercises **each audio sub-stack directly** with config-correct shapes
+(audio `[1,1,L]`; connectors 64/128 → 1536; diffusion head `noisy[N,64]` + `timesteps[N]` +
+`condition[N,1536]`), each call isolated in its own try/except. This is far more robust than
+reconstructing the training forward.
+
+**Validation (local, CPU):** loaded the real model via the tool's reference loader, hooked
+every submodule, ran the driver — **all 5 audio components fired**, and **946 / ~1001 leaf
+modules** fired total (vs 3/19 before). Probe: `_vibevoice_logs/_driver_probe.py`.
+
+**Why this helps promote:** `_preflight_capture_real_inputs` re-captures every *pending*
+(ungraduated) component on each run (it does not reuse stale captures), and capture tries the
+custom Layer-3 driver first. The driver is now registered (confirmed it loads + matches
+`VibeVoiceForConditionalGeneration`), so `promote`'s capture will feed the 9 audio components
+**real** activations instead of synthesized ones.
+
+**Next:** launching `promote` (QB2 / 1,1) with the driver in place.
+
+### Result — capture fix confirmed working on promote (~8:40 PM)
+`promote`'s preflight used the new driver and captured **9/9 pending components with REAL
+inputs** (was 3/19):
+```
+[preflight] running HF model once to capture REAL IO tensors for 9 pending component(s)
+[capture] loaded 3 learned driver(s)
+[capture] generic-driver: custom_driver[_registered_driver]: ok
+[capture] vibe_voice_acoustic_tokenizer_model / vibe_voice_semantic_tokenizer_model /
+          tokenizer_encoder / tokenizer_decoder / s_conv1d / s_conv_transpose1d /
+          speech_connector / vibe_voice_diffusion_head / timestep_embedder  — captured
+[preflight] captured 9/9 components; per-component PCC tests will use real inputs
+```
+Promote replayed the 10 already-graduated components and is now iterating the audio side
+(starting `s_conv1d`) with genuine activations. Running in tmux `vv_promote`, log
+`_vibevoice_logs/promote_latest.log`.
+
+### Promote progress
+- **~8:43 PM — `s_conv1d` graduated** → **11/25 on device, 14 to go** (02:07 into promote).
+  First audio-side component to clear post-capture-fix, and it went fast on real inputs —
+  the intended payoff of the driver.
+- **~8:55 PM — `s_conv_transpose1d` graduated** → **12/25 on device, 13 to go** (13:42 in).
+  Second audio-tokenizer conv cleared on real inputs.
+- **~8:59 PM — `speech_connector` graduated** → **13/25 on device, 12 to go** (17:21 in).
+  This is the `SpeechConnector` behind the earlier `acoustic_connector` 64×768-vs-64×1536
+  mat-mul error — fixed now that it gets correctly-shaped real inputs (64/128 → 1536).
+- **~9:03 PM — `timestep_embedder` graduated** → **14/25 on device, 11 to go** (21:25 in).
+  First piece of the diffusion head (timestep conditioning) — encouraging for the
+  planner-flagged risky component.
+- **~9:07 PM — `tokenizer_decoder` graduated** → **15/25 on device, 10 to go** (25:54 in).
+  Acoustic tokenizer's decoder (waveform reconstruction) now native.
+- **~9:13 PM — `tokenizer_encoder` graduated** → **16/25 on device, 9 to go** (31:38 in).
+  Acoustic tokenizer's encode path (audio → latents) now native, pairing with the decoder.
+- **~9:19 PM — `vibe_voice_acoustic_tokenizer_model` graduated** → **17/25** (38:29 in). The
+  full acoustic tokenizer aggregate.
+- **~9:24 PM — `vibe_voice_diffusion_head` graduated** → **18/25** (43:41 in). The
+  planner's riskiest component (iterative diffusion sampling) — native on real inputs.
+- **~9:24 PM — `vibe_voice_semantic_tokenizer_model` graduated** → **19/25** (47:46 in).
+
+### ✅ Bring-up COMPLETE (exit 0, ~9:24 PM)
+```
+BRING-UP (cc) DONE for microsoft/VibeVoice-1.5B
+  rounds=1  graduated=19
+  compute split (TT device vs CPU): 25/25 on device (100%), 0/25 on CPU (0%)
+    on device : REUSE=6  ADAPT=0  NEW-native=19  NEW-partial-CPU=0
+    on CPU    : NEW-fallback=0
+  operations: 25/25 on device (100%)
+  RUN ENDED: bring-up complete — gate can_stop (all graduated); pending=0, kernel-missing=0
+```
+- **Every component of VibeVoice-1.5B now runs natively on the single P150** — the whole model,
+  LM + acoustic/semantic tokenizers + connectors + diffusion head, PCC-verified at ≥0.99.
+- The capture fix was the unlock: it took the audio side from 3/19 real inputs to 9/9, and all
+  9 pending components graduated in a single promote round (rounds=1) with no wedges.
+
+### Next steps
+1. `python -m scripts.tt_hw_planner emit-e2e microsoft/VibeVoice-1.5B` — wire the graduated
+   components into the full TTS pipeline and grade it end-to-end.
+2. `python -m scripts.tt_hw_planner optimize microsoft/VibeVoice-1.5B --devices single` — tune
+   performance on the P150 (toward real-time audio).
+
+---
+
+## emit-e2e (pipeline build + grade) — in progress
+
+- **Launched ~9:40 PM** in tmux `vv_e2e`, log `_vibevoice_logs/emit_e2e_latest.log` (opus model,
+  e2e gate PCC ≥ 0.95).
+- **BUILDER** phase ran ~9:40–10:57 PM (~75 min, 100+ tool calls) and **finished (exit 0)** —
+  the 25 graduated components are wired into the full TTS pipeline.
+- Now in **PHASE 3: e2e harness fix-loop** (cc engine) — runs the assembled pipeline against the
+  end-to-end gate (Gate 1 no torch fallback · Gate 2 every graduated module invoked ·
+  Gate 3 PCC ≥ 0.95) and fixes any gaps. This is the true end-to-end verification.
+
+### ✅ emit-e2e PASSED (exit 0, ~11:19 PM) — full model verified on TTNN end-to-end
+The independent grade/fix loop built the TTS pipeline (`models/demos/vibevoice_1_5b/tt/pipeline.py`,
+one task head `tts`: text+voice → 24 kHz speech) and measured it on the P150:
+- **Gate 1 (native ttnn): PASS** · **Gate 2 (19/19 graduated modules invoked, missing=[]): PASS**
+- **Gate 3 (end-to-end PCC): PASS = 0.9998** — per-stage: hidden 0.997, latents 0.998,
+  audio 0.987, semantic 0.9998, feedback 0.9998; TT token schedule == HF.
+- **host-op selftest: `on_device=True, 0 host aten ops`** — *the real proof the model runs
+  fully on device with NO torch/CPU fallback in the forward* (answers "is it really on TTNN?"
+  beyond the component headcount).
+- Trace + 2-CQ: prefill/decode/diffusion captured host-free (trace PCC 1.0); **vocode** degraded
+  to single-CQ (acoustic decoder conv zero-padding isn't trace-capturable) — still PCC 1.0, a
+  perf note not a correctness gap.
+- **Final gate run: 3 passed** (`test_e2e_tts`, `test_trace_capture`, `test_host_free`).
+
+**Bottom line: VibeVoice-1.5B runs fully on the single P150 in native TTNN, end-to-end PCC 0.9998.**
+
+### Next steps
+1. (optional) run the demo for a human listen: `demo/demo_tts.py`.
+2. `optimize` on the P150 toward real-time (grid → dtype → kernels), incl. recovering the
+   vocode trace-capture (single-CQ degrade today).
+
+## Running the demo (`demo/demo_tts.py`) — bug found + fixed (~11:20 PM)
+
+Ran the emitted demo on the P150 to actually synthesize speech:
+```
+./python_env/bin/python -m models.demos.vibevoice_1_5b.demo.demo_tts \
+    --text 'Speaker 0: Hello there, this is VibeVoice running on a Tenstorrent Blackhole.' \
+    --frames 6 --ddpm-steps 5 --out _vibevoice_logs/vibevoice_tt.wav
+```
+
+**First run: the pipeline ran fully on device** — token schedule TT == HF, per-stage PCCs
+printed (hidden 0.988, latents 0.921, audio 0.960, semantic 0.998, feedback 0.996; these are
+lower than the e2e grade because the demo uses a different seed/inputs) — **but it crashed at
+the very last step and wrote no WAV**:
+
+```
+TT_FATAL: cq_id 0 is out of range
+  ... in demo_tts.py main() -> P._th(res["waveform_tt"]) -> ttnn.to_torch -> from_device
+RuntimeError: ... id < mesh_command_queues_.size()
+```
+
+**Root cause (a real bug in the emitted demo, not a device issue):** the demo converted the
+device-resident `waveform_tt` to a torch tensor *outside* the `try/finally`, i.e. **after
+`ttnn.close_device(device)` had already run**, so `to_torch` tried to pull a tensor off a
+closed device. (Also note: the original launcher piped through `tee`, so the shell reported
+`EXIT_CODE=0` from `tee` and masked Python's crash — misleading.)
+
+**Fix:** pull the waveform to host *before* the device closes (move the `_th` conversion inside
+the `try` block):
+```python
+try:
+    res = P.run_tts(device, model, processor, inputs=inputs, N=args.frames, S=args.ddpm_steps, golden=golden)
+    wav = P._th(res["waveform_tt"]).reshape(-1)   # pull to host BEFORE close_device
+finally:
+    ttnn.close_device(device)
+```
+**Second run (after the fix): SUCCESS.** The demo synthesized speech on the P150 and wrote the
+WAV cleanly (`EXIT_CODE=0`, JIT cache 100% hits on the warm run):
+```
+token schedule TT == HF = [151654, 151654, 151654, 151654, 151654, 151654]
+wrote 19200 samples (0.80s) to _vibevoice_logs/vibevoice_tt.wav   (38 KB, 24 kHz mono)
+e2e PCC = 0.960
+```
+The demo's PCC (0.960) is lower than the emit-e2e grade (0.9998) because the demo uses a
+different seed / default voice sample and a short horizon (`--frames 6 --ddpm-steps 5`); it's
+still a correct on-device synthesis. Output audio: `_vibevoice_logs/vibevoice_tt.wav`.
+
+### Why the demo clip is an unlistenable ~1s blip (expected, not a TT bug)
+The emitted demo reuses the **bring-up correctness harness**, not VibeVoice's real generation:
+- the "voice prompt" is a synthetic 130/320 Hz sine tone (`default_voice_sample()`), not a voice;
+- generation is capped to `N=6` frames (~0.8s) and `S=5` DDPM steps, greedy, `cfg_scale=1.0`;
+- the whole path exists to prove **numerical equivalence to the HF golden** (PCC), which it does
+  — stock HF at these same settings produces the same blip. It never targeted audio quality.
+
+### Hearing "real" speech — `_vibevoice_logs/real_tts.py`
+Tried VibeVoice's stock `model.generate()` on CPU first — it **fails against transformers 5.x**
+(`GenerationMixin._prepare_generation_config() takes 2 positional arguments but 3 were given`),
+exactly the version-skew the golden's docstring documents (why they hand-rolled the loop).
+So instead drove the **same faithful reference loop uncapped** (`N_MAX=400`, LM stops itself)
+with the config's real **20 DDPM steps**. Result: LM emitted 39 speech frames then a stop token,
+**5.20s / 124,800 samples** → `_vibevoice_logs/vibevoice_real.wav` (also `~/vibevoice_real.wav`).
+Timbre is still synthetic (no real speaker file on disk; `cfg_scale=1.0`), but it's a full-length,
+proper-step utterance rather than the harness blip.
+
+## Pre-optimize BASELINE (eager path) — set before touching `optimize`
+
+**Output verification (signal stats):**
+| file | dur | rms | active | zero-cross |
+|------|-----|-----|--------|-----------|
+| `vibevoice_tt.wav` (harness N=6/S=5) | 0.80s | 0.079 | 9.9% | 271/s (sparse blip) |
+| `vibevoice_real.wav` (uncapped N=37/S=20) | 5.20s | 0.108 | 61.8% | 1854/s (speech-like) |
+
+**Is the inference path trace+2CQ enabled? NO — it runs EAGER today.** Trace+2CQ is implemented
+and *validated per-stage in an isolated self-test* (`trace_capture_selftest`/`host_op_selftest`:
+prefill/decode/diffusion host-free trace PCC 1.0, vocode single-CQ fallback). But the real
+generation loop `VibeVoiceTTS.run()` (used by demo + e2e) is written correctness-first:
+- **eager** op dispatch (no `begin/execute_trace` in the loop),
+- **no KV cache** — the LM is re-run full-recompute over the whole growing sequence every token,
+- the **diffusion loop round-trips host↔device every DDPM step** (`_tt(speech)` up, `_th(eps)` down,
+  host scheduler step) → S host round-trips per frame.
+
+**Measured device latency (P150, warm/compiled, median of 3):**
+| config | frames | device latency | audio | RTF (audio/compute) | per-frame |
+|--------|--------|----------------|-------|---------------------|-----------|
+| N=6, S=5   |  6 |  1.65s |  0.80s | **0.484×** | 0.276s |
+| N=39, S=20 | 37 | 11.98s |  4.93s | **0.412×** | 0.324s |
+
+Per-stage (device-synced, S=20, one frame): prefill LM (seq=73) 0.068s · diffusion frame
+(20 steps, host round-trips) 0.091s · acoustic decode (vocode) 0.083s · semantic encode 0.081s.
+
+**Baseline verdict: ~0.4–0.48× real-time (i.e. ~2–2.4× slower than real-time).** Biggest
+optimize levers, in order: (1) keep the DDPM loop resident on-device (kill the 20 host round-trips
+/frame) + enable trace, (2) KV-cache the LM decode (today O(L) recompute per token), (3) trace+2CQ
+the run loop, (4) recover the vocode trace-capture (single-CQ today).

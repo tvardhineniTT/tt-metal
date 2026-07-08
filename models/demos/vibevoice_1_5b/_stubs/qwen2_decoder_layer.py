@@ -1,0 +1,203 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native TTNN port of `qwen2_decoder_layer` of microsoft/VibeVoice-1.5B.
+
+Reference submodule: `model.language_model.layers.0`, a standard HF
+`transformers.models.qwen2.modeling_qwen2.Qwen2DecoderLayer`
+(hidden_size=1536, num_attention_heads=12, num_key_value_heads=2,
+head_dim=128, intermediate_size=8960, rms_norm_eps=1e-6):
+
+    residual = x
+    x = input_layernorm(x)                      # RMSNorm
+    x = self_attn(x, position_embeddings, attention_mask)  # GQA + RoPE. The optional additive
+                                                  # attention_mask ([1,1,T,T] or [1,T,T] of 0/-inf) is added to
+                                                  # the scaled scores right before the softmax; when None
+                                                  # (the isolated per-layer PCC harness) behavior is unchanged.
+                                                  # The full model (qwen2_model) composes this layer and passes
+                                                  # the causal mask through this kwarg.
+    x = residual + x
+
+    residual = x
+    x = post_attention_layernorm(x)              # RMSNorm
+    x = mlp(x)                                   # SwiGLU
+    x = residual + x
+
+`self_attn` GQA: 12 query heads, 2 KV heads (n_rep=6, `repeat_kv`-style
+block-repeat, not interleaved), RoPE via `rotate_half(x)*sin + x*cos`
+(cos/sin supplied by the harness as the `position_embeddings` kwarg,
+broadcast over the head dim), scaling = head_dim**-0.5, softmax attention,
+o_proj (no bias). `mlp` is the same SwiGLU FFN as `_stubs/feed_forward_network.py`.
+"""
+
+from __future__ import annotations
+
+import ttnn
+
+_DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+
+def build(device, torch_module):
+    """Bind the trained Qwen2DecoderLayer weights and return a native ttnn forward closure."""
+    m = torch_module
+    attn = m.self_attn
+    mlp = m.mlp
+
+    hidden_size = attn.q_proj.weight.shape[1]
+    num_heads = attn.q_proj.weight.shape[0] // attn.head_dim
+    num_kv_heads = attn.k_proj.weight.shape[0] // attn.head_dim
+    head_dim = attn.head_dim
+    n_rep = num_heads // num_kv_heads
+    scaling = float(attn.scaling)
+
+    input_ln_eps = float(m.input_layernorm.variance_epsilon)
+    post_ln_eps = float(m.post_attention_layernorm.variance_epsilon)
+
+    def _mm_weight(w):
+        return ttnn.from_torch(
+            w.detach().float().t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+
+    def _row(t_1d):
+        return ttnn.from_torch(
+            t_1d.detach().float().reshape(1, 1, -1).contiguous(),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+        )
+
+    input_ln_w = _row(m.input_layernorm.weight)
+    post_ln_w = _row(m.post_attention_layernorm.weight)
+
+    q_w = _mm_weight(attn.q_proj.weight)
+    q_b = _row(attn.q_proj.bias) if attn.q_proj.bias is not None else None
+    k_w = _mm_weight(attn.k_proj.weight)
+    k_b = _row(attn.k_proj.bias) if attn.k_proj.bias is not None else None
+    v_w = _mm_weight(attn.v_proj.weight)
+    v_b = _row(attn.v_proj.bias) if attn.v_proj.bias is not None else None
+    o_w = _mm_weight(attn.o_proj.weight)
+
+    gate_w = _mm_weight(mlp.gate_proj.weight)
+    up_w = _mm_weight(mlp.up_proj.weight)
+    down_w = _mm_weight(mlp.down_proj.weight)
+
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+
+    def _to_ttnn_f32(t):
+        if not isinstance(t, ttnn.Tensor):
+            return ttnn.from_torch(t.float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        return ttnn.typecast(t, ttnn.float32) if t.get_dtype() != ttnn.float32 else t
+
+    def _rms_norm(x, weight_row, eps):
+        sq = ttnn.mul(x, x, memory_config=_DRAM)
+        mean_sq = ttnn.mean(sq, dim=-1, keepdim=True)
+        denom = ttnn.rsqrt(ttnn.add(mean_sq, eps), memory_config=_DRAM)
+        return ttnn.mul(ttnn.mul(x, denom, memory_config=_DRAM), weight_row, memory_config=_DRAM)
+
+    def _linear(x, w, b):
+        y = ttnn.matmul(x, w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        if b is not None:
+            y = ttnn.add(y, b, memory_config=_DRAM)
+        return y
+
+    def _split_heads(x, B, T, n_heads):
+        # [B, T, n_heads*head_dim] -> [B, n_heads, T, head_dim]
+        x = ttnn.reshape(x, (B, T, n_heads, head_dim))
+        return ttnn.permute(x, (0, 2, 1, 3))
+
+    def _merge_heads(x, B, T, n_heads):
+        # [B, n_heads, T, head_dim] -> [B, T, n_heads*head_dim]
+        x = ttnn.permute(x, (0, 2, 1, 3))
+        return ttnn.reshape(x, (B, T, n_heads * head_dim))
+
+    def _rotate_half(x):
+        half = head_dim // 2
+        shape = list(x.shape)
+        x1 = ttnn.slice(x, [0, 0, 0, 0], shape[:3] + [half])
+        x2 = ttnn.slice(x, [0, 0, 0, half], shape[:3] + [head_dim])
+        return ttnn.concat([ttnn.mul(x2, -1.0), x1], dim=-1, memory_config=_DRAM)
+
+    def _apply_rope(x, cos, sin):
+        # cos, sin: [B, 1, T, head_dim] (already unsqueezed for the head dim)
+        return ttnn.add(
+            ttnn.mul(x, cos, memory_config=_DRAM),
+            ttnn.mul(_rotate_half(x), sin, memory_config=_DRAM),
+            memory_config=_DRAM,
+        )
+
+    def _repeat_kv(x, B, T):
+        # [B, num_kv_heads, T, head_dim] -> [B, num_heads, T, head_dim], block-repeat (not interleaved).
+        if n_rep == 1:
+            return x
+        x = ttnn.reshape(x, (B, num_kv_heads, 1, T, head_dim))
+        x = ttnn.repeat(x, (1, 1, n_rep, 1, 1))
+        return ttnn.reshape(x, (B, num_kv_heads * n_rep, T, head_dim))
+
+    def _swiglu_mlp(x):
+        gate = ttnn.silu(
+            ttnn.matmul(x, gate_w, compute_kernel_config=compute_config, memory_config=_DRAM), memory_config=_DRAM
+        )
+        up = ttnn.matmul(x, up_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        h = ttnn.mul(gate, up, memory_config=_DRAM)
+        return ttnn.matmul(h, down_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+
+    def forward(hidden_states, *args, position_embeddings=None, attention_mask=None, **kwargs):
+        x = _to_ttnn_f32(hidden_states)
+        B, T, _ = x.shape
+
+        cos, sin = position_embeddings
+        cos = _to_ttnn_f32(cos)
+        sin = _to_ttnn_f32(sin)
+        cos = ttnn.reshape(cos, (B, 1, T, head_dim))
+        sin = ttnn.reshape(sin, (B, 1, T, head_dim))
+
+        residual = x
+        h = _rms_norm(x, input_ln_w, input_ln_eps)
+
+        q = _split_heads(_linear(h, q_w, q_b), B, T, num_heads)
+        k = _split_heads(_linear(h, k_w, k_b), B, T, num_kv_heads)
+        v = _split_heads(_linear(h, v_w, v_b), B, T, num_kv_heads)
+
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+
+        k = _repeat_kv(k, B, T)
+        v = _repeat_kv(v, B, T)
+
+        attn_weights = ttnn.matmul(
+            q, ttnn.permute(k, (0, 1, 3, 2)), compute_kernel_config=compute_config, memory_config=_DRAM
+        )
+        attn_weights = ttnn.mul(attn_weights, scaling, memory_config=_DRAM)
+        if attention_mask is not None:
+            mask = _to_ttnn_f32(attention_mask)
+            if len(mask.shape) == 3:
+                # [1, T, T] -> [1, 1, T, T] so it broadcasts over the head dim.
+                mask = ttnn.reshape(mask, (mask.shape[0], 1, mask.shape[1], mask.shape[2]))
+            attn_weights = ttnn.add(attn_weights, mask, memory_config=_DRAM)
+        attn_weights = ttnn.softmax(attn_weights, dim=-1)
+        attn_output = ttnn.matmul(attn_weights, v, compute_kernel_config=compute_config, memory_config=_DRAM)
+        attn_output = _merge_heads(attn_output, B, T, num_heads)
+        attn_output = _linear(attn_output, o_w, None)
+
+        x = ttnn.add(residual, attn_output, memory_config=_DRAM)
+
+        residual = x
+        h = _rms_norm(x, post_ln_w, post_ln_eps)
+        h = _swiglu_mlp(h)
+        x = ttnn.add(residual, h, memory_config=_DRAM)
+
+        return x
+
+    return forward
+
+
+def qwen2_decoder_layer(*args, **kwargs):
+    raise RuntimeError(
+        "qwen2_decoder_layer requires build(device, torch_module) to bind trained weights; the bare callable has no parameters."
+    )

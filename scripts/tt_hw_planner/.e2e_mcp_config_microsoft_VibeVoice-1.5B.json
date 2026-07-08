@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "e2e-mcp": {
+      "command": "/local/ttuser/teja/tt-metal/python_env/bin/python",
+      "args": [
+        "/local/ttuser/teja/tt-metal/scripts/tt_hw_planner/e2e_mcp.py"
+      ],
+      "env": {
+        "E2E_MCP_DEMO_DIR": "models/demos/vibevoice_1.5b",
+        "E2E_MCP_PCC": "0.95",
+        "E2E_MCP_TIMEOUT": "14400",
+        "E2E_MODEL_ID": "microsoft/VibeVoice-1.5B",
+        "E2E_ALL_TASKS": "0",
+        "E2E_REQUIRE_TRACE": "1",
+        "E2E_REQUIRE_ON_DEVICE": "1",
+        "TT_METAL_HOME": "/local/ttuser/teja/tt-metal",
+        "PYTHONPATH": "/local/ttuser/teja/tt-metal",
+        "PATH": "/local/ttuser/teja/tt-metal/python_env/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}

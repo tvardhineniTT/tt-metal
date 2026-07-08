@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "bringup-mcp": {
+      "command": "/local/ttuser/teja/tt-metal/python_env/bin/python",
+      "args": [
+        "/local/ttuser/teja/tt-metal/scripts/tt_hw_planner/bringup_mcp.py"
+      ],
+      "env": {
+        "BRINGUP_MCP_DEMO_DIR": "/tmp/tt_hw_planner_microsoft_VibeVoice-1.5B_1783465526/models/demos/vibevoice_1_5b",
+        "BRINGUP_MCP_MODEL_ID": "microsoft/VibeVoice-1.5B",
+        "BRINGUP_MCP_STATE": "/tmp/tt_hw_planner_microsoft_VibeVoice-1.5B_1783465526/models/demos/vibevoice_1_5b/.bringup_cc_state.json",
+        "BRINGUP_MCP_MAX_ATTEMPTS": "5",
+        "BRINGUP_MCP_PCC": "0.99",
+        "BRINGUP_MCP_TIMEOUT": "1800",
+        "BRINGUP_MCP_AGENT_BIN": "/local/ttuser/.local/bin/claude",
+        "TT_HW_PLANNER_LOADER_RESOLVER": "",
+        "TT_METAL_HOME": "/local/ttuser/teja/tt-metal",
+        "PYTHONPATH": "/local/ttuser/teja/tt-metal",
+        "PATH": "/local/ttuser/teja/tt-metal/python_env/bin:/local/ttuser/.local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
