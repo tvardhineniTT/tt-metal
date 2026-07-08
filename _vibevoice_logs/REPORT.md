@@ -657,5 +657,23 @@ only effect is `forward` is host-op-free after warm-up so the padded conv captur
 replayed for 3 distinct (cond,noise) pairs via resident cond/noise buffers (host->device stage +
 `execute_trace`, no device alloc): PCC feedback = **1.000000**, audio = **1.000000** every rep,
 no hang. Both trace-heavy halves of the per-frame step (LM decode + post-LM compute) are now
-proven trace-ready. Next: Phase 4 (accumulate each frame's audio into a fixed waveform buffer with
-no allocation) and Phase 5 (assemble the zero-alloc resident loop into `run()`; e2e PCC + RTF).
+proven trace-ready.
+
+### Phase 4 + 5 — full traced generation loop (DONE, PCC green)
+Assembled the whole per-frame loop as TWO replayed traces with zero steady-state device allocation
+(`_vibevoice_logs/_trace_e2e_probe.py`):
+* **setup (eager, once):** prefill the KV-cache; warm-up (compile) the two step graphs; re-prefill
+  to reset state; capture `trace_post` and `trace_lm`.
+* **Phase 4 audio accumulation:** each frame's `[1,1,3200]` chunk is masked-added into a fixed
+  `[1,1,N,3200]` waveform buffer at a staged frame one-hot (same in-place trick as the KV write) —
+  no `concat`-growing list, no per-frame allocation.
+* **per frame (replay):** read the 4 valid-token logits to host → constrained argmax (records the
+  token, guards the diffusion fast path); stage the changing inputs (noise, RoPE cos/sin, decode
+  mask, KV one-hot, waveform one-hot) via host->device copies; `execute_trace(post)` (writes
+  feedback→next-decode-input + waveform[f]); `execute_trace(lm)` (feedback → next hidden + logits +
+  in-place KV). The LM output buffer IS the post chain's `cond` and the post `feedback` IS the LM's
+  next input — so no extra copies.
+
+**PCC gate — green** (N=6/S=5): traced token schedule == eager; **PCC(traced,eager)=0.999890**,
+**PCC(traced,HF)=0.999877**. The entire generation loop is now traced and numerically faithful.
+Next: measure RTF (traced vs eager) and fold the traced path into `pipeline.run()` as an opt-in.
