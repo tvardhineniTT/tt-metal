@@ -525,3 +525,42 @@ degrading as the sequence grows** (matters for long utterances) and — the real
 decode step **fixed-shape**, so it is now traceable. **The dominant per-frame cost is the 20
 sequential diffusion-head dispatches + vocode + semantic, all eager op-dispatch** (the tuner's 31 %
 host-overhead). That is exactly what **trace+2CQ** removes → Step 3. Log `_vibevoice_logs/bench_kvcache.log`.
+
+Committed as checkpoint `ef82d72a07`.
+
+## Manual structural optimize — Step 3: trace the diffusion loop (ATTEMPTED — blocked, diagnosed)
+
+**Plan.** The single biggest per-frame item is the diffusion head dispatched **S=20× sequentially**
+(0.114 s, 37 %). Every per-step timestep + DPM coefficient is identical across frames, so the only
+per-frame-varying inputs are `cond` and the initial `noise`. That makes the *whole* S-step loop an
+ideal trace target: pin `cond`/`noise` to persistent buffers, capture the full loop once, then each
+frame is a **single `execute_trace`** instead of 20× (head + solver) eager dispatches. Implemented
+`_build_diff_trace` + a traced `_sample_latent` (with an eager `_sample_latent_core` fallback) and
+opened the e2e/bench devices with a `trace_region_size`.
+
+**Result — blocked by a hard architectural constraint.** The device **hung** (>6 min vs 70 s) with:
+`Allocating device buffers is unsafe due to the existence of an active trace. These buffers may be
+corrupted once a trace is executed.` Root cause: the real AR `run()` **interleaves** the persistent
+diffusion trace with (a) the **growing KV-cache** (`ttnn.concat` allocates a bigger K/V every step)
+and (b) per-frame **eager allocations** for vocode / semantic / connectors / LM-decode. Holding a
+trace *active* across all of that corrupts it and deadlocks the device.
+
+The proven trace pattern in the codebase (`xtts_v2`/vibevoice `Pipeline.run_selftest`) is
+**capture → execute → `release_trace`** on **fully-resident** buffers *in isolation* — never a
+persistent trace held across a long run that keeps allocating. So trace-in-the-real-run is not a
+drop-in; it needs the run to become **allocation-stable** first.
+
+**Reverted** the trace attempt to keep the tree at the validated `ef82d72a07` checkpoint (eager
+diffusion, KV-cache). No regression.
+
+**Concrete path forward (scoped, larger).** To land trace in the real run:
+1. **Fixed-capacity KV-cache** — pre-allocate `[1, kv_heads, C, head_dim]` per layer and *write* the
+   new K/V at the running position (slice-assign) instead of `concat`-growing. Removes the per-step
+   allocation churn and makes the decode step allocation-stable.
+2. **Resident vocode / semantic / connectors** — fixed-shape, pre-allocated I/O buffers, reused each
+   frame (no per-frame `from_torch`/allocation), so the eager high-water mark stops moving.
+3. **Trace each fixed-shape stage** (diffusion loop, vocode, semantic, decode) with copy-in/execute/
+   copy-out, keeping every buffer resident — mirroring the working `Pipeline` self-test but wired
+   into `run()`. Optionally add the CQ1 (2CQ) input-staging that `Pipeline` already scaffolds.
+This is the remaining lever for the 31 % host-dispatch idle and is where the real-time headroom is;
+it is a substantial, PCC-gated refactor rather than an incremental edit.
