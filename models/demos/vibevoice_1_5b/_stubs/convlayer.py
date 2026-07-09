@@ -59,28 +59,40 @@ def build(device, torch_module):
     def _to_f32(t):
         return ttnn.typecast(t, ttnn.float32) if t.get_dtype() != ttnn.float32 else t
 
+    _TILE_H = 32
+
     def _pad_time(x_tc, pad_l, pad_r):
         if pad_l == 0 and pad_r == 0:
-            return x_tc
+            return x_tc, 0
         B, T, C = x_tc.shape
+        # Round the causal left-pad up to a full tile so the zero block's own
+        # tile boundary lines up with x_tc's (both multiples of 32). A
+        # fractional-tile pad (e.g. pad_l=6) forces ttnn.concat to re-tile the
+        # shared boundary tile via TilizeWithValPadding on every call; padding
+        # to a whole tile instead makes the concat a plain tile-list splice
+        # (no value-padding kernel). The extra leading zero rows are never
+        # read (the per-tap slice below is offset to skip them), so the
+        # numerics are unchanged -- only the padding buffer's shape grows.
+        pad_l_aligned = ((pad_l + _TILE_H - 1) // _TILE_H) * _TILE_H if pad_l else 0
         pieces = []
-        if pad_l:
-            pieces.append(cached_zeros(_zc, (B, pad_l, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
+        if pad_l_aligned:
+            pieces.append(cached_zeros(_zc, (B, pad_l_aligned, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
         pieces.append(x_tc)
         if pad_r:
             pieces.append(cached_zeros(_zc, (B, pad_r, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
-        return ttnn.concat(pieces, dim=1, memory_config=_DRAM)
+        return ttnn.concat(pieces, dim=1, memory_config=_DRAM), (pad_l_aligned - pad_l)
 
     def forward(x, *args, **kwargs):
         # x: [B, C, T] channels-first
         x = _to_f32(x)
         x_tc = ttnn.transpose(x, 1, 2)  # [B, T, C]
-        xp = _pad_time(x_tc, pad_left, 0)
-        Lp = int(xp.shape[1])
+        xp, extra_pad = _pad_time(x_tc, pad_left, 0)
+        Lp = int(xp.shape[1]) - extra_pad
         t_out = Lp - (kernel_size - 1)
         y = None
         for tap in range(kernel_size):
-            xs = ttnn.slice(xp, [0, tap, 0], [1, tap + t_out, dim])
+            off = extra_pad + tap
+            xs = ttnn.slice(xp, [0, off, 0], [1, off + t_out, dim])
             term = ttnn.mul(xs, taps[tap], memory_config=_DRAM)
             y = term if y is None else ttnn.add(y, term, memory_config=_DRAM)
         if bias_row is not None:

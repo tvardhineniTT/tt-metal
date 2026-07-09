@@ -204,40 +204,20 @@ def build(device, torch_module):
                 ttnn.fill_cache(v_cache, v, 0)
                 k_att, v_att, T_kv = k, v, T  # prefill still does local causal attention
             elif write_onehot is not None:
-                import os as _os
-
-                if _os.environ.get("_KVDEBUG"):
-                    print(
-                        f"_KVDEBUG k_cache={tuple(k_cache.shape)} v_cache={tuple(v_cache.shape)} "
-                        f"write_onehot={tuple(write_onehot.shape)} k={tuple(k.shape)} v={tuple(v.shape)} "
-                        f"k_cache.dtype={k_cache.dtype} write_onehot.dtype={write_onehot.dtype} "
-                        f"k_cache.layout={k_cache.layout} k_cache.memory_config={k_cache.memory_config()}",
-                        flush=True,
-                    )
-                    raise SystemExit(0)
                 # TRACEABLE decode write: no baked seq index. Write the token's K/V into the
-                # `write_onehot`-selected row via a pure-elementwise masked add (f32-exact), then
-                # copy back into the SAME persistent buffer in place. Because the position lives in
-                # the staged `write_onehot` tensor (not a Python int), one captured trace is valid at
-                # every decode position; the copy-in-place accumulates the cache across replays.
+                # `write_onehot`-selected row via a single fused C++ Metalium kernel
+                # (models/demos/vibevoice_1_5b/_stubs/kv_cache_select_op.py, invoked through
+                # ttnn.generic_op) that computes cache_new = cache + onehot*(new - cache) in one
+                # pass (reads cache/onehot/new tiles from DRAM, does the broadcast + select
+                # entirely in L1/dst-registers, writes straight back into the cache's own DRAM
+                # buffer) — no materialized DRAM intermediates. Because the position lives in the
+                # staged `write_onehot` tensor (not a Python int), one captured trace is valid at
+                # every decode position; the in-place write accumulates the cache across replays.
                 #   cache = cache*(1 - onehot) + k*onehot     (onehot: [B,1,C,1], k: [B,kv,1,head_dim])
-                inv = ttnn.add(ttnn.multiply(write_onehot, -1.0), 1.0)
-                ttnn.copy(
-                    ttnn.add(
-                        ttnn.multiply(k_cache, inv, memory_config=_DRAM),
-                        ttnn.multiply(k, write_onehot, memory_config=_DRAM),
-                        memory_config=_DRAM,
-                    ),
-                    k_cache,
-                )
-                ttnn.copy(
-                    ttnn.add(
-                        ttnn.multiply(v_cache, inv, memory_config=_DRAM),
-                        ttnn.multiply(v, write_onehot, memory_config=_DRAM),
-                        memory_config=_DRAM,
-                    ),
-                    v_cache,
-                )
+                from models.demos.vibevoice_1_5b._stubs.kv_cache_select_op import kv_cache_select
+
+                kv_cache_select(k_cache, write_onehot, k)
+                kv_cache_select(v_cache, write_onehot, v)
                 k_att, v_att, T_kv = k_cache, v_cache, int(k_cache.shape[2])
             else:  # decode: append one token at cache_pos, attend over all C
                 ttnn.update_cache(k_cache, k, cache_pos)
