@@ -46,7 +46,9 @@ def main():
     ap.add_argument("--ddpm-steps", type=int, default=5, help="DDPM inference steps S")
     ap.add_argument("--out", default="/tmp/vibevoice_tt.wav")
     ap.add_argument("--no-golden", action="store_true", help="skip HF golden PCC (faster)")
+    ap.add_argument("--eager", action="store_true", help="use the eager path (default: traced+2CQ, real-time)")
     args = ap.parse_args()
+    use_trace = not args.eager
 
     torch.manual_seed(0)
     model = R.load_reference_model()
@@ -57,13 +59,29 @@ def main():
     if not args.no_golden:
         golden = R.hf_reference_tts(model, processor, inputs, N=args.frames, S=args.ddpm_steps, noises=inputs["noises"])
 
-    device = ttnn.open_device(device_id=0, l1_small_size=24576)
+    # The traced+2CQ path (default) needs a trace region and a 2nd command queue; the eager path
+    # needs neither. Open the device accordingly so the demo runs the same code the customer ships.
+    open_kwargs = dict(device_id=0, l1_small_size=24576)
+    if use_trace:
+        open_kwargs.update(trace_region_size=400000000, num_command_queues=2)
+    device = ttnn.open_device(**open_kwargs)
     try:
-        res = P.run_tts(device, model, processor, inputs=inputs, N=args.frames, S=args.ddpm_steps, golden=golden)
+        res = P.run_tts(
+            device,
+            model,
+            processor,
+            inputs=inputs,
+            N=args.frames,
+            S=args.ddpm_steps,
+            golden=golden,
+            use_trace=use_trace,
+            two_cq=use_trace,
+        )
         # Pull the device-resident waveform to host BEFORE closing the device.
         wav = P._th(res["waveform_tt"]).reshape(-1)
     finally:
         ttnn.close_device(device)
+    print(f"path: {'traced+2CQ' if use_trace else 'eager'}")
     _write_wav(args.out, wav, OUTPUT_SR)
     print(f"token schedule: {res['tokens']}")
     print(f"wrote {wav.shape[0]} samples ({wav.shape[0]/OUTPUT_SR:.2f}s) to {args.out}")

@@ -691,3 +691,34 @@ from eliminating the per-op host dispatch across the ~28-layer decode + diffusio
 chain every frame (host-bound → single `execute_trace` dispatch per segment). PCC is preserved
 end-to-end (0.9999 vs eager and vs HF). Remaining headroom: Phase 6 (2CQ input staging) and folding
 the traced path into `pipeline.run()` as the default when a trace region is available.
+
+### Phase 6 — trace+2CQ folded into `pipeline.run()` (the customer path) + CORRECTED RTF
+The prototype numbers above (`_bench_rtf.py`, RTF 0.87 / 1.66×) were measured on a **forced 39-frame
+traced loop while the eager reference stopped early on a token** — an apples-to-oranges frame count.
+The productionized path fixes both the measurement and the plumbing:
+
+- **Folded into the real entry point.** `VibeVoiceTTS.run()` gained an opt-in `use_trace`/`two_cq`
+  path (eager fallback preserved). The single LM instance is reused via a new host-free traced-decode
+  branch in the `qwen2_model` stub (`write_onehot` masked-add KV write) — no weight duplication.
+  `demo_tts` and the e2e test open the device with `trace_region_size` + `num_command_queues=2` and
+  run this same path, so demo == test == customer.
+- **2CQ.** Per-frame inputs (noise, RoPE cos/sin, decode mask, KV one-hot, waveform one-hot) are
+  precomputed once, then staged on **CQ1 with events overlapping CQ0 compute** (frame f+1 staged
+  while frame f computes). Contribution is small — the staging is a few KB — so the headline win is
+  trace (host-dispatch removal), not the CQ1 overlap.
+- **Gated.** New `test_e2e_tts_traced` passes: **19/19 stubs native, e2e PCC 0.99989** vs HF.
+- **Corrected RTF** (`_bench_final.py`, N=39 / S=20, 5.20 s audio, `bench_force_diffusion=True` so
+  BOTH paths run exactly 39 real diffusion frames — comparable):
+
+      eager      : 11538.1 ms | 295.8 ms/frame | RTF 2.219
+      traced+2CQ :  5547.8 ms | 142.3 ms/frame | RTF 1.067
+      speedup    : 2.08x
+
+  **Honest read:** at S=20 the traced+2CQ path is **RTF ≈ 1.07** — essentially at the real-time line,
+  marginally over (~0.35 s over budget on 5 s). Real-time (RTF < 1) is reached at **S ≲ 15** or by
+  Tracy-guided diffusion-head op tuning. The frame budget is fixed at **133.3 ms** (3200 samples @
+  24 kHz); per-frame cost is dominated by the diffusion head × S.
+
+**Still open (2 red on the completion checklist):** (a) Tracy-validate the RTF (current numbers are
+wall-clock best-of-3), and (b) manual Tracy op-level analysis of the traced path's highest-cost
+modules — expected to point at the diffusion head, the lever to push S=20 under RTF 1.0.

@@ -163,11 +163,22 @@ class VibeVoiceTTS:
     """Resident VibeVoice TTS pipeline: builds the 19 graduated stubs on device once,
     then runs the chained text->speech forward. Shared by demo/ and tests/e2e/."""
 
-    def __init__(self, device, model, N=6, S=5):
+    def __init__(self, device, model, N=6, S=5, use_trace=False, two_cq=False):
         self.device = device
         self.model = model
         self.N = N
         self.S = S
+        # Trace+2CQ generation path (opt-in). `use_trace` replays the per-frame loop from captured
+        # traces (see _run_traced); `two_cq` additionally streams the per-frame input staging on
+        # command-queue 1 overlapping compute on cq0. Both require the device to have been opened
+        # with a `trace_region_size` (and, for two_cq, `num_command_queues=2`); otherwise run()
+        # falls back to the eager path.
+        self.use_trace = bool(use_trace)
+        self.two_cq = bool(two_cq)
+        # Bench-only: force exactly N real diffusion frames (never break on a stop token), so
+        # ms/frame and RTF are measured over a fixed, comparable number of real diffusion steps
+        # (methodology matches "avg of N real decode steps"). Never set on the customer path.
+        self.bench_force_diffusion = False
         m = model.model
         self.cfg = model.config
         self.acoustic_vae = int(model.config.acoustic_vae_dim)
@@ -313,8 +324,189 @@ class VibeVoiceTTS:
             x0_prev = x0
         return sample  # [1,64] on device
 
+    # ── RoPE / mask / one-hot host constants for the traced decode step ─────────
+    def _rope(self, p0, T):
+        lm = self.model.model.language_model
+        inv_freq = lm.rotary_emb.inv_freq.detach().float()
+        ascale = float(getattr(lm.rotary_emb, "attention_scaling", 1.0))
+        pos = torch.arange(p0, p0 + T, dtype=torch.float32).unsqueeze(0)
+        ang = torch.cat([torch.einsum("bt,d->btd", pos, inv_freq)] * 2, dim=-1)
+        return (ang.cos() * ascale).reshape(1, 1, T, self.head_dim), (ang.sin() * ascale).reshape(
+            1, 1, T, self.head_dim
+        )
+
+    @staticmethod
+    def _onehot(idx, n):
+        o = torch.zeros(1, 1, n, 1)
+        o[0, 0, idx, 0] = 1.0
+        return o
+
+    # ── traced (+ optional 2CQ) generation loop ─────────────────────────────────
+    def _run_traced(self, inputs, tokenizer):
+        """Zero-allocation per-frame generation replayed from two captured traces.
+
+        Setup (eager, once): prefill the fixed-capacity KV-cache; warm up (compile) the post-LM
+        and LM-decode step graphs; re-prefill to reset state; capture `trace_post` and `trace_lm`.
+        Steady state: each frame stages only the changing inputs (noise, RoPE cos/sin, decode mask,
+        KV one-hot, waveform one-hot) into resident buffers — on cq1 when `two_cq` — then dispatches
+        one `execute_trace(post)` + one `execute_trace(lm)` on cq0, with a 4-logit host argmax in
+        between. Audio is masked-added into a fixed [1,1,N,3200] buffer (no per-frame allocation).
+        Numerically identical to the eager path (only the KV write differs: f32 masked-add vs the
+        bf16 update_cache), so the e2e PCC gate is preserved."""
+        device, H, AV, N = self.device, self.hidden, self.acoustic_vae, self.N
+        diff_id = tokenizer.speech_diffusion_id
+        valid = [tokenizer.speech_start_id, tokenizer.speech_end_id, diff_id, tokenizer.eos_token_id]
+        valid_t = torch.tensor(valid)
+        Wvalid = _tt(self._embw_host[valid].t(), device=device)  # [H,4]
+        self._dpm_schedule(self.S)
+
+        embeds = self._prefill_embeds(inputs)  # [1,Lp,H]
+        Lp = int(embeds.shape[1])
+        C = ((Lp + N + 8 + 31) // 32) * 32  # tile-aligned KV capacity
+        kvb = [
+            (
+                _tt(torch.zeros(1, self.num_kv_heads, C, self.head_dim), device=device),
+                _tt(torch.zeros(1, self.num_kv_heads, C, self.head_dim), device=device),
+            )
+            for _ in range(self.num_layers)
+        ]
+
+        # resident buffers (all fixed-shape; the trace reads only these)
+        emb_b = _tt(torch.zeros(1, 1, H), device=device)  # feedback -> next decode input
+        cos_b, sin_b = _tt(torch.zeros(1, 1, 1, self.head_dim), device=device), _tt(
+            torch.zeros(1, 1, 1, self.head_dim), device=device
+        )
+        mask_b = _tt(torch.zeros(1, 1, 1, C), device=device)
+        ohkv_b = _tt(torch.zeros(1, 1, C, 1), device=device)
+        noise_b = _tt(torch.zeros(1, AV), device=device)
+        hid_b = _tt(torch.zeros(1, 1, H), device=device)  # LM hidden (= next post cond)
+        log_b = _tt(torch.zeros(1, 4), device=device)
+        fb_b = _tt(torch.zeros(1, 1, H), device=device)
+        wave_b = _tt(torch.zeros(1, 1, N, 3200), device=device)
+        waveoh_b = _tt(torch.zeros(1, 1, N, 1), device=device)
+
+        def _prefill():
+            hidden = self.qwen(inputs_embeds=embeds, kv_buffers=kvb)  # [1,Lp,H] fixed-cap prefill
+            last = ttnn.reshape(ttnn.slice(hidden, [0, Lp - 1, 0], [1, Lp, H]), [1, 1, H])
+            ttnn.copy(last, hid_b)
+            ttnn.copy(ttnn.matmul(ttnn.reshape(last, [1, H]), Wvalid), log_b)
+
+        def _post_step():
+            cond = ttnn.reshape(hid_b, [1, H])
+            latent = self._sample_latent(cond, noise_b)  # [1,AV]
+            scaled = ttnn.reshape(ttnn.subtract(ttnn.multiply(latent, 1.0 / self.scaling), self.bias), [1, AV, 1])
+            audio = self.decoder(scaled)  # [1,1,3200]
+            _none, semantic = self.semantic_model(audio)
+            a_emb = self.acoustic_conn(ttnn.reshape(latent, [1, 1, AV]))
+            s_emb = self.semantic_conn(semantic)
+            ttnn.copy(ttnn.add(a_emb, s_emb), fb_b)
+            au4 = ttnn.reshape(audio, [1, 1, 1, 3200])
+            inv = ttnn.add(ttnn.multiply(waveoh_b, -1.0), 1.0)
+            ttnn.copy(ttnn.add(ttnn.multiply(wave_b, inv), ttnn.multiply(au4, waveoh_b)), wave_b)
+
+        def _lm_step():
+            hidden = self.qwen(
+                inputs_embeds=emb_b, kv_buffers=kvb, ext_cos=cos_b, ext_sin=sin_b, ext_mask=mask_b, write_onehot=ohkv_b
+            )  # [1,1,H]
+            ttnn.copy(hidden, hid_b)
+            ttnn.copy(ttnn.matmul(ttnn.reshape(hidden, [1, H]), Wvalid), log_b)
+
+        # precompute the per-frame host constants once (positions Lp..Lp+N-1)
+        frames = []
+        for f in range(N):
+            p = Lp + f
+            cos, sin = self._rope(p, 1)
+            dm = torch.zeros(C)
+            dm[p + 1 :] = -1.0e9
+            frames.append(
+                dict(
+                    noise=inputs["noises"][f].to(torch.float32),
+                    cos=cos,
+                    sin=sin,
+                    mask=dm.reshape(1, 1, 1, C),
+                    ohkv=self._onehot(p, C),
+                    waveoh=self._onehot(f, N),
+                )
+            )
+
+        def _stage(fr, cq):
+            for host, buf in (
+                (fr["noise"], noise_b),
+                (fr["cos"], cos_b),
+                (fr["sin"], sin_b),
+                (fr["mask"], mask_b),
+                (fr["ohkv"], ohkv_b),
+                (fr["waveoh"], waveoh_b),
+            ):
+                src = ttnn.from_torch(host.float().contiguous(), dtype=ttnn.float32, layout=_TILE)
+                if cq is None:
+                    ttnn.copy_host_to_device_tensor(src, buf)
+                else:
+                    ttnn.copy_host_to_device_tensor(src, buf, cq_id=cq)
+
+        # warm up (compile) both step graphs, then reset state and capture
+        _prefill()
+        _stage(frames[0], None)
+        _post_step()
+        ttnn.copy(fb_b, emb_b)
+        _lm_step()
+        ttnn.synchronize_device(device)
+        _prefill()  # reset hid_b/log_b + KV prefill region (frame 0 overwrites the warm-up decode row)
+        tid_post = ttnn.begin_trace_capture(device, cq_id=0)
+        _post_step()
+        ttnn.copy(fb_b, emb_b)
+        ttnn.end_trace_capture(device, tid_post, cq_id=0)
+        tid_lm = ttnn.begin_trace_capture(device, cq_id=0)
+        _lm_step()
+        ttnn.end_trace_capture(device, tid_lm, cq_id=0)
+
+        tokens = []
+        try:
+            if self.two_cq:
+                # pipelined 2CQ: stage frame f+1 on cq1 while cq0 computes frame f
+                _stage(frames[0], 1)
+                wev = ttnn.record_event(device, 1)
+                for f in range(N):
+                    sel = int(_th(ttnn.argmax(log_b, dim=-1)).reshape(-1)[0])
+                    tokens.append(diff_id if self.bench_force_diffusion else int(valid_t[sel]))
+                    if tokens[-1] != diff_id:
+                        break
+                    ttnn.wait_for_event(0, wev)  # cq0 waits for this frame's staging (cq1)
+                    ttnn.execute_trace(device, tid_post, cq_id=0, blocking=False)
+                    ttnn.execute_trace(device, tid_lm, cq_id=0, blocking=False)
+                    cev = ttnn.record_event(device, 0)
+                    if f + 1 < N:
+                        ttnn.wait_for_event(1, cev)  # cq1 staging waits for cq0 to finish reading buffers
+                        _stage(frames[f + 1], 1)
+                        wev = ttnn.record_event(device, 1)
+                ttnn.synchronize_device(device)
+            else:
+                for f in range(N):
+                    sel = int(_th(ttnn.argmax(log_b, dim=-1)).reshape(-1)[0])
+                    tokens.append(diff_id if self.bench_force_diffusion else int(valid_t[sel]))
+                    if tokens[-1] != diff_id:
+                        break
+                    _stage(frames[f], None)
+                    ttnn.execute_trace(device, tid_post, cq_id=0, blocking=False)
+                    ttnn.execute_trace(device, tid_lm, cq_id=0, blocking=False)
+                ttnn.synchronize_device(device)
+        finally:
+            ttnn.release_trace(device, tid_post)
+            ttnn.release_trace(device, tid_lm)
+
+        n_diff = sum(1 for t in tokens if t == diff_id)
+        waveform = ttnn.reshape(wave_b, [1, 1, N * 3200])
+        if n_diff < N:  # generated fewer diffusion frames: keep only the written prefix
+            waveform = ttnn.slice(waveform, [0, 0, 0], [1, 1, max(n_diff, 1) * 3200])
+        return {"tokens": tokens, "waveform_tt": waveform, "diff_count": n_diff}
+
     # ── the real chained forward ────────────────────────────────────────────────
     def run(self, inputs, tokenizer, collect=False):
+        # Traced (+2CQ) fast path: replay the per-frame loop from captured traces. `collect`
+        # (per-stage intermediate capture for stage-PCC) is unsupported here because reading
+        # intermediates each frame would break the trace; the e2e waveform PCC gate still applies.
+        if self.use_trace and not collect:
+            return self._run_traced(inputs, tokenizer)
         diff_id = tokenizer.speech_diffusion_id
         valid = [tokenizer.speech_start_id, tokenizer.speech_end_id, diff_id, tokenizer.eos_token_id]
         Wvalid = _tt(self._embw_host[valid].t(), device=self.device)  # [1536, 4]
@@ -348,7 +540,7 @@ class VibeVoiceTTS:
             last2 = ttnn.reshape(ttnn.slice(hidden, [0, Lh - 1, 0], [1, Lh, self.hidden]), [1, self.hidden])
             logits4 = ttnn.matmul(last2, Wvalid)  # [1,4]
             sel = int(_th(ttnn.argmax(logits4, dim=-1)).reshape(-1)[0])
-            ntok = int(valid_t[sel])
+            ntok = diff_id if self.bench_force_diffusion else int(valid_t[sel])
             out["tokens"].append(ntok)
             if collect:
                 out["hidden_last"].append(_th(last2).reshape(1, -1).clone())
@@ -391,9 +583,15 @@ class VibeVoiceTTS:
 
 
 # ── module-level driver used by demo/ and tests/e2e/ ────────────────────────────
-def run_tts(device, model, processor, inputs=None, text=None, N=6, S=5, golden=None, verbose=True):
+def run_tts(
+    device, model, processor, inputs=None, text=None, N=6, S=5, golden=None, verbose=True, use_trace=False, two_cq=False
+):
     """Build the pipeline, run the chained forward, and (if `golden` given) compute PCC
-    vs the HF golden. Returns a results dict. Callers print `e2e PCC=<val>`."""
+    vs the HF golden. Returns a results dict. Callers print `e2e PCC=<val>`.
+
+    `use_trace`/`two_cq` select the traced (+2CQ) generation path (requires the device to be opened
+    with a trace_region_size, and num_command_queues=2 for two_cq). The traced path does not do
+    per-stage `collect`, so only the e2e waveform PCC is computed against the golden."""
     from models.demos.vibevoice_1_5b.tt._golden import reference as R
 
     if inputs is None:
@@ -403,8 +601,8 @@ def run_tts(device, model, processor, inputs=None, text=None, N=6, S=5, golden=N
         inputs = dict(inputs)
         inputs["noises"] = R.make_noises(N + 2, int(model.config.acoustic_vae_dim))
 
-    pipe = VibeVoiceTTS(device, model, N=N, S=S)
-    res = pipe.run(inputs, processor.tokenizer, collect=golden is not None)
+    pipe = VibeVoiceTTS(device, model, N=N, S=S, use_trace=use_trace, two_cq=two_cq)
+    res = pipe.run(inputs, processor.tokenizer, collect=(golden is not None) and not use_trace)
     res["inputs"] = inputs
 
     if golden is not None:

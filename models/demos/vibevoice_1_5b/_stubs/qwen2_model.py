@@ -89,8 +89,34 @@ def build(device, torch_module):
         use_cache=False,
         kv_buffers=None,
         cache_pos=None,
+        ext_cos=None,
+        ext_sin=None,
+        ext_mask=None,
+        write_onehot=None,
         **kwargs,
     ):
+        # ── TRACEABLE decode fast path ────────────────────────────────────────────
+        # When `write_onehot` is given (a single decode token, T=1), EVERY shape-dependent
+        # constant is supplied by the caller as a RESIDENT device buffer already staged for this
+        # step — the per-token RoPE cos/sin (`ext_cos`/`ext_sin`), the capacity mask (`ext_mask`),
+        # the KV write position (`write_onehot`) — so this path issues NO host op (no `from_torch`)
+        # and can be captured into a trace. The layer writes K/V in place via the masked-add
+        # (`write_onehot`) instead of `update_cache`. Reused across steps by re-staging those buffers.
+        if write_onehot is not None:
+            h = (
+                inputs_embeds
+                if inputs_embeds.get_dtype() == ttnn.float32
+                else ttnn.typecast(inputs_embeds, ttnn.float32)
+            )
+            for i, layer_forward in enumerate(layer_forwards):
+                h = layer_forward(
+                    h,
+                    position_embeddings=(ext_cos, ext_sin),
+                    attention_mask=ext_mask,
+                    kv_buf=kv_buffers[i],
+                    write_onehot=write_onehot,
+                )
+            return _rms_norm(h, final_norm_w, final_norm_eps, compute_config)
         # VibeVoice feeds precomputed inputs_embeds (speech embeds injected + AR feedback);
         # the isolated PCC test feeds input_ids. Support both; both paths are host-free.
         #
