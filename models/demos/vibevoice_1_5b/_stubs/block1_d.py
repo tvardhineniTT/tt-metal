@@ -73,11 +73,7 @@ def build(device, torch_module):
         # x_cf: [B, C, T] channels-first -> normalize over C.
         x_tc = ttnn.transpose(x_cf, 1, 2)  # [B, T, C]
         x_tc = _to_f32(x_tc)
-        sq = ttnn.mul(x_tc, x_tc, memory_config=_DRAM)
-        mean_sq = ttnn.mean(sq, dim=-1, keepdim=True)
-        denom = ttnn.rsqrt(ttnn.add(mean_sq, eps), memory_config=_DRAM)
-        out = ttnn.mul(x_tc, denom, memory_config=_DRAM)
-        out = ttnn.mul(out, weight_row, memory_config=_DRAM)
+        out = ttnn.rms_norm(x_tc, epsilon=eps, weight=weight_row, memory_config=_DRAM)
         return ttnn.transpose(out, 1, 2)  # back to [B, C, T]
 
     def forward(x, *args, **kwargs):

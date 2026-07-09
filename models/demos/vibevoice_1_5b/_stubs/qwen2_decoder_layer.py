@@ -204,6 +204,17 @@ def build(device, torch_module):
                 ttnn.fill_cache(v_cache, v, 0)
                 k_att, v_att, T_kv = k, v, T  # prefill still does local causal attention
             elif write_onehot is not None:
+                import os as _os
+
+                if _os.environ.get("_KVDEBUG"):
+                    print(
+                        f"_KVDEBUG k_cache={tuple(k_cache.shape)} v_cache={tuple(v_cache.shape)} "
+                        f"write_onehot={tuple(write_onehot.shape)} k={tuple(k.shape)} v={tuple(v.shape)} "
+                        f"k_cache.dtype={k_cache.dtype} write_onehot.dtype={write_onehot.dtype} "
+                        f"k_cache.layout={k_cache.layout} k_cache.memory_config={k_cache.memory_config()}",
+                        flush=True,
+                    )
+                    raise SystemExit(0)
                 # TRACEABLE decode write: no baked seq index. Write the token's K/V into the
                 # `write_onehot`-selected row via a pure-elementwise masked add (f32-exact), then
                 # copy back into the SAME persistent buffer in place. Because the position lives in
