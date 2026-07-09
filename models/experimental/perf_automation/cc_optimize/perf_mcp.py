@@ -330,15 +330,112 @@ def _op_ladder_status(open_op: dict, op_code: str, attempts: list) -> tuple[bool
             False,
             "structural",
             "per-op ladder exhausted but a gap remains -> the residual bottleneck is STRUCTURAL. "
-            "INVESTIGATE this model's architecture/source for REDUCIBLE WORK (use bound_by as a HINT, "
-            "not a rule: memory-bound -> are these bytes reducible? e.g. a sparse/MoE matmul loading "
-            "experts that don't fire -> gather; recompute across steps -> cache. dispatch-bound -> fuse "
-            "adjacent ops / trace the region). Improvise the restructure for THIS model, measure it, and "
-            "record_kernel_attempt(...,'structural', note=<what you found + did>). If there is genuinely no "
-            "reducible work, record 'structural' with note='none: <evidence you checked>' to mark it tried.",
+            "INVESTIGATE this model's architecture/source for REDUCIBLE WORK, and START WITH CONCRETE "
+            "ATTRIBUTION: identify the PRODUCER and CONSUMER ops around THIS op (grep the model source / "
+            "read the op sequence) and state WHY it exists before trying to remove it. Check these first, "
+            "in order: (1) LAYOUT CHURN -- is this a tilize/untilize/to_layout inserted only because a "
+            "neighbor wants the other layout? If so, keep a consistent layout across those stages to "
+            "delete the round-trip (this is usually the biggest, tt-lang-independent win). (2) HOST "
+            "ROUND-TRIPS -- from_device/to_torch/from_torch feeding this op; can the surrounding logic be "
+            "moved on-device (resident buffers, on-device index/mask math) to cut the host gap? (3) then "
+            "the bound_by HINT (not a rule): memory-bound -> are these bytes reducible (sparse/MoE gather; "
+            "cache recompute)? dispatch/COUNT-bound -> reduce op COUNT via cross-op fusion or trace/2-CQ "
+            "(a single fused kernel for one op does NOT help a count-bound aggregate). Improvise the "
+            "restructure for THIS model, measure it against BOTH device_ms AND check_full_pipeline_latency, "
+            "and record_kernel_attempt(...,'structural', note=<producer/consumer found + what you did>). If "
+            "there is genuinely no reducible work, record 'structural' with note='none: <evidence>' to mark it tried.",
         )
     # every box ticked -> genuine irreducible residual -> DONE for this op
     return (True, "done", "checklist complete (grid+dtype+tt-lang+C++ + structural assessment) -> irreducible")
+
+
+# ------------------------------------------------------------------------------------------------
+# Regime triage + ROI projection (ADVISORY, added 2026-07). Lets the SOLE-authority gate tell the
+# agent — BEFORE it burns a full kernel-authoring cycle — whether the per-op ladder is even worth
+# climbing on THIS metric. Motivated by a Kokoro-82M run where the loop spent ~15 min authoring a
+# correct tt-lang kernel for a dispatch/count-bound eltwise op that could NOT move device time, and
+# a device_ms micro-gain diverged e2e by +16%. PURELY ADDITIVE: never changes can_stop or the
+# deterministic ladder; only adds advisory fields + a directive hint. Best-effort; on any failure it
+# yields no advice and the gate is byte-identical to before.
+# ------------------------------------------------------------------------------------------------
+def _projected_op_gain_ms(gap_ms, next_rung, bound_by) -> float:
+    """Fraction of an op's roofline gap a PER-OP DEVICE lever can plausibly recover, by rung + bound.
+    Kernel rungs (tt-lang/cpp) recover ~0 on dispatch/count/host-bound ops (the cost is op COUNT /
+    host round-trips, not per-kernel compute); structural/host/tp rungs are not per-op device wins."""
+    r = (next_rung or "").lower()
+    b = (bound_by or "").lower()
+    if r.startswith("knob"):
+        factor = {
+            "memory": 0.3,
+            "dram": 0.3,
+            "dram_interleaved": 0.3,
+            "both": 0.3,
+            "dispatch": 0.1,
+            "count": 0.1,
+            "host": 0.0,
+        }.get(b, 0.4)
+    elif r in ("tt-lang", "cpp"):
+        factor = 0.0 if b in ("dispatch", "count", "host") else 0.35
+    else:  # structural / host / tp-fracture (single-chip) — not a per-op device-time lever
+        factor = 0.0
+    try:
+        return round(float(gap_ms) * factor, 3)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _regime_and_roi(blocking: list, device_ms: float) -> dict:
+    """Classify the dominant bottleneck regime from the blocking-op mix and project how much of
+    device_ms the per-op ladder can realistically recover. Advisory only; returns {} on any error."""
+    try:
+        by_bound: dict = {}
+        by_rung: dict = {}
+        projected = 0.0
+        for b in blocking:
+            g = float(b.get("gap_ms") or 0.0)
+            kb = (b.get("bound_by") or "").lower()
+            kr = (b.get("next_rung") or "").lower()
+            by_bound[kb] = by_bound.get(kb, 0.0) + g
+            by_rung[kr] = by_rung.get(kr, 0.0) + g
+            projected += _projected_op_gain_ms(g, b.get("next_rung"), b.get("bound_by"))
+        total = sum(by_bound.values()) or 1.0
+        host_share = by_bound.get("host", 0.0) / total
+        disp_share = (by_bound.get("dispatch", 0.0) + by_bound.get("count", 0.0)) / total
+        struct_share = by_rung.get("structural", 0.0) / total
+        if host_share >= 0.25:
+            regime = "host-bound"
+        elif disp_share >= 0.40:
+            regime = "dispatch-bound"
+        elif struct_share >= 0.50:
+            regime = "layout/structural-bound"
+        else:
+            regime = "compute-bound"
+        low_yield = bool(blocking) and projected < max(1.0, 0.05 * float(device_ms or 0.0))
+        return {
+            "regime": regime,
+            "projected_recoverable_ms": round(projected, 3),
+            "projected_recoverable_pct": round(100.0 * projected / float(device_ms or 1.0), 1),
+            "low_yield": low_yield,
+        }
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _low_yield_advisory(roi: dict) -> str:
+    """The steer appended to the directive when the per-op ladder is projected low-yield."""
+    regime = roi.get("regime", "?")
+    ms = roi.get("projected_recoverable_ms", 0.0)
+    pct = roi.get("projected_recoverable_pct", 0.0)
+    return (
+        f" ⚠ LOW-YIELD (regime={regime}): the per-op ladder projects only ~{ms} ms ({pct}%) recoverable "
+        f"on device_ms for the current blocking ops. Do NOT spend a full kernel-authoring cycle on a "
+        f"dispatch/count/host-bound op (expected device gain ≈ 0). Instead: (a) on next_target do the "
+        f"STRUCTURAL rung with CONCRETE ATTRIBUTION — name the producer/consumer op that forces this "
+        f"op (esp. tilize/untilize layout churn and from_device/to_torch host round-trips) and whether "
+        f"that work is reducible in source; (b) if regime is host/dispatch-bound, the real lever is "
+        f"op-COUNT reduction / trace / 2-CQ / on-device host-op elimination, measured against "
+        f"check_full_pipeline_latency (e2e), NOT device_ms. Record the structural attempt either way."
+    )
 
 
 class _Run:
@@ -1054,6 +1151,10 @@ def termination_check() -> dict:
         blocking.append(host_block)
     can_stop = not blocking
     halt = next((b for b in blocking if b.get("next_rung") == "tt-lang:install-required"), None)
+    # ADVISORY (never changes can_stop): per-op ROI projection + model regime triage.
+    for b in blocking:
+        b["expected_gain_ms"] = _projected_op_gain_ms(b.get("gap_ms"), b.get("next_rung"), b.get("bound_by"))
+    roi = _regime_and_roi(blocking, dev)
     # DETERMINISTIC SELECTION: the single op+rung the agent must work next (largest-gap blocking op).
     next_target = (
         {
@@ -1063,6 +1164,7 @@ def termination_check() -> dict:
             "bound_by": blocking[0]["bound_by"],
             "rung": blocking[0]["next_rung"],
             "gap_ms": blocking[0]["gap_ms"],
+            "expected_gain_ms": blocking[0].get("expected_gain_ms"),
             "reason": blocking[0]["reason"],
         }
         if blocking
@@ -1076,6 +1178,10 @@ def termination_check() -> dict:
         "at_floor": at_floor,
         "residual_gap_ms": rep.get("residual_gap_ms"),
         "material_gap_threshold_ms": _MATERIAL_GAP_MS,
+        "regime": roi.get("regime"),
+        "projected_recoverable_ms": roi.get("projected_recoverable_ms"),
+        "projected_recoverable_pct": roi.get("projected_recoverable_pct"),
+        "low_yield": roi.get("low_yield", False),
         "next_target": next_target,
         "blocking_ops": blocking,
         "cleared_ops": cleared,
@@ -1094,7 +1200,7 @@ def termination_check() -> dict:
             "earlier rung is untried. WRITE-BACK: after you COMMIT a win you IMPROVISED (recall_knobs "
             "had no match), call distill_knob to persist it for reuse; if the win re-used a provisional "
             "lever from another model, pass its id to distill_knob to graduate it. Re-run "
-            "termination_check after each rung."
+            "termination_check after each rung." + (_low_yield_advisory(roi) if roi.get("low_yield") else "")
         ),
     }
 

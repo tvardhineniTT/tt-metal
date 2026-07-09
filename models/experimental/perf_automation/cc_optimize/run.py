@@ -112,6 +112,14 @@ def _latest_manifest(perf_dir: Path) -> Path | None:
     return cands[0] if cands else None
 
 
+def _run_state(manifest: Path) -> str | None:
+    """Read the run FSM state that sits next to a manifest (best-effort)."""
+    try:
+        return json.loads((manifest.parent / "state.json").read_text()).get("state")
+    except Exception:
+        return None
+
+
 def discover(
     demo_dir: Path, repo_root: Path, devices: str, metric: str, perf_test=None, case=None, pcc_test=None
 ) -> dict | None:
@@ -134,10 +142,25 @@ def discover(
         cmd += ["--pcc-test", pcc_test]
     if case:
         cmd += ["-k", case]
+    prev = _latest_manifest(perf_dir)
+    prev_mtime = prev.stat().st_mtime if prev else -1.0
     rc = subprocess.run(cmd, cwd=str(perf_dir), env=cc_env(repo_root, devices)).returncode
-    if rc != 0:
-        return None
     mani = _latest_manifest(perf_dir)
+    fresh = bool(mani) and mani.stat().st_mtime > prev_mtime
+    if rc != 0:
+        # before_loop is known to occasionally segfault in _ttnn.so during interpreter
+        # teardown *after* it has already written a complete manifest and marked the run
+        # BEFORE_LOOP_DONE (device time, buckets, and roofline target all persisted). A
+        # teardown-only crash must not discard finished discovery work, so accept the run
+        # when this invocation produced a fresh, completed manifest; only rc!=0 with no
+        # fresh/complete manifest is a genuine discovery failure.
+        if fresh and _run_state(mani) == "BEFORE_LOOP_DONE":
+            print(
+                f"  [optimize/cc] before_loop exited {rc} during teardown, but discovery "
+                f"completed (fresh manifest, state=BEFORE_LOOP_DONE) — continuing."
+            )
+        else:
+            return None
     return json.loads(mani.read_text()) if mani else None
 
 
@@ -1047,9 +1070,7 @@ def run_cc_optimize(
     for pipe in pipes:
         print(f"  [optimize/cc] === optimizing pipeline: {pipe['task']} ===")
         try:
-            results.append(
-                optimize_pipeline(repo_root, manifest_path, pipe, devices, metric, model_name, max_rounds)
-            )
+            results.append(optimize_pipeline(repo_root, manifest_path, pipe, devices, metric, model_name, max_rounds))
         except Exception as exc:  # noqa: BLE001 — never let one pipeline's crash kill the whole run silently
             _print_optimize_stop(pipe, exc)
             results.append(None)
