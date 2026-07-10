@@ -9,9 +9,9 @@ script text + reference voice sample -> 24 kHz speech waveform, produced by the
 19 graduated native TTNN stubs. Writes a .wav and prints the token schedule,
 per-stage PCC, and final e2e PCC vs the HF golden.
 
-Run:
+Run (quality defaults: S=20 ddpm steps, 64-frame horizon so the utterance finishes naturally):
     ./python_env/bin/python -m models.demos.vibevoice_1_5b.demo.demo_tts \
-        --text "Speaker 0: Hello there." --frames 6 --ddpm-steps 5 --out /tmp/vibevoice_tt.wav
+        --text "Speaker 0: Hello there." --no-golden --out /tmp/vibevoice_tt.wav
 """
 
 from __future__ import annotations
@@ -42,8 +42,10 @@ def _write_wav(path, wav, sr):
 def main():
     ap = argparse.ArgumentParser(description="VibeVoice-1.5B TTS on Tenstorrent")
     ap.add_argument("--text", default="Speaker 0: Hello there, this is a test.")
-    ap.add_argument("--frames", type=int, default=6, help="number of speech-diffusion frames (horizon N)")
-    ap.add_argument("--ddpm-steps", type=int, default=5, help="DDPM inference steps S")
+    ap.add_argument(
+        "--frames", type=int, default=64, help="max speech-diffusion frames (horizon N; LM stops earlier naturally)"
+    )
+    ap.add_argument("--ddpm-steps", type=int, default=20, help="DDPM inference steps S (20 = quality anchor)")
     ap.add_argument("--out", default="/tmp/vibevoice_tt.wav")
     ap.add_argument("--no-golden", action="store_true", help="skip HF golden PCC (faster)")
     ap.add_argument("--eager", action="store_true", help="use the eager path (default: traced+2CQ, real-time)")

@@ -82,10 +82,13 @@ def build(device, torch_module):
             pieces.append(cached_zeros(_zc, (B, pad_r, C), ttnn.float32, ttnn.TILE_LAYOUT, device))
         return ttnn.concat(pieces, dim=1, memory_config=_DRAM), (pad_l_aligned - pad_l)
 
-    def forward(x, *args, **kwargs):
-        # x: [B, C, T] channels-first
-        x = _to_f32(x)
-        x_tc = ttnn.transpose(x, 1, 2)  # [B, T, C]
+    def forward_tc(x_tc, *args, **kwargs):
+        # Channels-last core: [B, T, C] -> [B, T, C]. This is where all the real
+        # work happens; the depthwise tap-accumulate is naturally channels-last
+        # (taps broadcast as [1,1,C]). Block1D calls this directly so the mixer
+        # participates in a single channels-last block instead of transposing in
+        # and out around it (see block1_d.py) -- killing the layout churn.
+        x_tc = _to_f32(x_tc)
         xp, extra_pad = _pad_time(x_tc, pad_left, 0)
         Lp = int(xp.shape[1]) - extra_pad
         t_out = Lp - (kernel_size - 1)
@@ -97,8 +100,16 @@ def build(device, torch_module):
             y = term if y is None else ttnn.add(y, term, memory_config=_DRAM)
         if bias_row is not None:
             y = ttnn.add(y, bias_row, memory_config=_DRAM)
+        return y
+
+    def forward(x, *args, **kwargs):
+        # x: [B, C, T] channels-first (graduated interface, unchanged).
+        x = _to_f32(x)
+        x_tc = ttnn.transpose(x, 1, 2)  # [B, T, C]
+        y = forward_tc(x_tc)
         return ttnn.transpose(y, 1, 2)  # [B, C, T]
 
+    forward.forward_tc = forward_tc  # channels-last fast path for Block1D
     return forward
 
 

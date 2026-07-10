@@ -13,10 +13,10 @@ Tool: `scripts/tt_hw_planner` (automated HuggingFace → TTNN bring-up).
 | Hardware | P150 Blackhole, single chip, mesh 1×1 |
 | Mesh / TP / DP | 1×1, TP=1, DP=1 |
 | On-device | Neural compute True · host = token argmax + generation control only |
-| Per-frame latency (traced+2CQ, S=20, bf16 head+LM) | 124.7 ms/frame |
-| RTF (S=20, 24 kHz, bf16 head+LM) | traced+2CQ **0.935** · eager 2.13 (**2.28×** speedup) |
-| e2e latency (5.20 s audio, N=39/S=20) | 4863 ms (traced+2CQ) · 11076 ms (eager) |
-| e2e fidelity | waveform PCC **0.99932** vs HF golden (bf16 head+LM) · 19/19 stubs native TTNN |
+| Per-frame latency (traced+2CQ, S=20, bf16 head+LM, channels-last vocoder) | 121.0 ms/frame |
+| RTF (S=20, 24 kHz) | traced+2CQ **0.907** · eager 2.03 (**2.24×** speedup) |
+| e2e latency (5.20 s audio, N=39/S=20) | 4718 ms (traced+2CQ) · 10554 ms (eager) |
+| e2e fidelity | waveform PCC **0.99932** vs HF golden · 19/19 stubs native TTNN |
 | Trace + 2CQ | **Full** — folded into `pipeline.run()` (2 traces + CQ1 staging), e2e PCC-gated |
 | Audio | 5.20 s @ 24 kHz — "Speaker 0: Hello there, this is a test." |
 
@@ -790,3 +790,58 @@ TTS model, so the vocoder/semantic path stays fp32. Logs: `_vibevoice_logs/{bf16
 
 **Landed bf16 = diffusion head + LM, RTF 0.935 (2.28× eager), e2e PCC 0.99932.** Remaining headroom is
 structural (the vocoder's datamove/layout-churn), not precision — a target for Tracy-guided op work.
+
+## Structural optimize — channels-last `Block1D` (kill the vocoder layout-churn) (DONE, PCC-gated)
+
+The vocoder (acoustic decoder) + semantic encoder are **~44% of per-frame cost** and, unlike the head,
+are **datamove/layout-bound, not matmul-bound** (which is why bf16 did nothing for them). Per-stub
+micro-timing (`_vibevoice_logs/_prof_stages.py`) showed the tell: every `block1_d` call cost **~2 ms
+regardless of T** — T=1 cost 2.26 ms, T=3200 cost 2.11 ms. That fixed cost is op overhead + tensor
+transposes, not compute.
+
+**Root cause:** `Block1D` carried its state channels-first `[B,C,T]`, but *every* sub-op inside it —
+the two RMSNorms (normalize over C), the depthwise mixer taps (`[1,1,C]` broadcast), the `gamma`/
+`ffn_gamma` scales, and the FFN — naturally wants **channels-last `[B,T,C]`**. So the block was doing
+~10 `transpose(1,2)` per block (transpose→transpose-back identity pairs), each a device datamove, plus
+the mixer transposed in/out again on top.
+
+**Fix (`block1_d.py` + `convlayer.py`):** run the whole block channels-last — **one** transpose in,
+**one** transpose out. `convlayer` now exposes a transpose-free channels-last core (`forward_tc`,
+`[B,T,C]→[B,T,C]`) that `Block1D` calls directly; its channels-first `forward` is unchanged so the
+isolated `convlayer` PCC harness stays byte-identical. Cuts ~8 transposes/block × 26 vocoder blocks
+(+ the semantic encoder's blocks). Numerically exact (removed ops are identity transpose pairs).
+
+**Result (traced+2CQ, N=39/S=20, 5.20 s audio):**
+
+| | vocoder | semantic | RTF | per-frame | e2e PCC |
+|---|---|---|---|---|---|
+| before (bf16 head+LM) | 63.5 ms | 61.7 ms | 0.935 | 124.7 ms | 0.99932 |
+| **channels-last Block1D** | **57.6 ms** | **56.4 ms** | **0.907** | **121.0 ms** | **0.99932** |
+
+**+3% RTF (0.935→0.907, 2.24× eager) at zero PCC cost.** Both isolated harnesses (`test_convlayer`,
+`test_block1_d`) and the `test_e2e_tts_traced` gate (19/19 stubs, PCC 0.99932) stay green. Logs:
+`_vibevoice_logs/{prof_stages,prof_stages2,bench_final2,e2e_traced_gate3}.log`.
+
+## Diffusion-step (S) sweep — evaluated, NOT reduced (quality-first)
+
+The diffusion head runs S× per frame and scales ~linearly in S, so fewer steps is the obvious remaining
+RTF lever. Swept S ∈ {20,15,12,10,8,6} on the traced+2CQ path (`_vibevoice_logs/_sampler_sweep.py`),
+measuring RTF (matched N=39) and a log-STFT distance of the audio vs the S=20 anchor:
+
+| S | RTF | log-STFT dist vs S20 |
+|---|---|---|
+| **20 (kept)** | **0.907–0.915** | 0.000 (anchor) |
+| 15 | 0.844 | 0.110 |
+| 12 | 0.809 | 0.120 |
+| 10 | 0.787 | 0.154 |
+| 8 | 0.750 | 0.100 |
+| 6 | 0.724 | 0.137 |
+
+**Decision: keep S=20.** The quality metric **jumps on the very first cut** (S20→15 = 0.11) then plateaus —
+i.e. steps are **quality-limited, not a free win** (the diffusion latent feeds back into the LM, so each S
+is a different trajectory; note natural frame counts swung 24–39). RTF also shows **diminishing returns**
+past S≈10 (0.787→0.724 from 10→6). For a quality-sensitive TTS deliverable the ~0.12 RTF we could claw
+back isn't worth the audible cost, so **S=20 stays the default** (customer demo now defaults to S=20 / 64-frame
+horizon). The step knob remains available (`--ddpm-steps`) for latency-over-quality use cases.
+
+**Landed, quality-neutral: RTF 0.907 at full S=20 quality, e2e PCC 0.99932.**

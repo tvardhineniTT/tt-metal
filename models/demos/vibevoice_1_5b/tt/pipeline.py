@@ -110,6 +110,18 @@ def instrument_stubs():
                 INVOKED[name] = INVOKED.get(name, 0) + 1
                 return fwd(*fa, **fk)
 
+            # Preserve (and instrument) the channels-last fast path some stubs expose
+            # (e.g. convlayer.forward_tc, called by block1_d) so it still counts as an
+            # invocation of this stub — otherwise the "all stubs invoked" gate misses it.
+            tc = getattr(fwd, "forward_tc", None)
+            if tc is not None:
+
+                def wrapped_tc(*fa, **fk):
+                    INVOKED[name] = INVOKED.get(name, 0) + 1
+                    return tc(*fa, **fk)
+
+                wrapped_fwd.forward_tc = wrapped_tc
+
             return wrapped_fwd
 
         return wrapped

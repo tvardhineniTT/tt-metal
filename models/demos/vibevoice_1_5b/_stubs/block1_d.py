@@ -66,41 +66,36 @@ def build(device, torch_module):
     gamma_row = _row(gamma) if gamma is not None else None
     ffn_gamma_row = _row(ffn_gamma) if ffn_gamma is not None else None
 
+    # Channels-last core of the mixer (depthwise causal conv) so the whole block
+    # can run in [B, T, C] without transposing in/out around every sub-op.
+    mixer_forward_tc = getattr(mixer_forward, "forward_tc", None)
+
     def _to_f32(t):
         return ttnn.typecast(t, ttnn.float32) if t.get_dtype() != ttnn.float32 else t
 
-    def _conv_rms_norm(x_cf, weight_row, eps):
-        # x_cf: [B, C, T] channels-first -> normalize over C.
-        x_tc = ttnn.transpose(x_cf, 1, 2)  # [B, T, C]
-        x_tc = _to_f32(x_tc)
-        out = ttnn.rms_norm(x_tc, epsilon=eps, weight=weight_row, memory_config=_DRAM)
-        return ttnn.transpose(out, 1, 2)  # back to [B, C, T]
-
     def forward(x, *args, **kwargs):
+        # The whole block runs channels-last [B, T, C]: RMSNorm (normalizes over C),
+        # the depthwise mixer (taps broadcast as [1,1,C]), the gamma scales ([1,1,C]),
+        # and the FFN all want channels-last, so we transpose ONCE on the way in and
+        # ONCE on the way out instead of flipping channels-first<->last ~10x per block.
         x = _to_f32(x)
+        x_tc = ttnn.transpose(x, 1, 2)  # [B, C, T] -> [B, T, C] (once)
 
-        residual = x
-        h = _conv_rms_norm(x, norm_weight, norm_eps)
-        h = mixer_forward(h)  # convlayer child: [B, C, T] -> [B, C, T]
+        residual = x_tc
+        h = ttnn.rms_norm(x_tc, epsilon=norm_eps, weight=norm_weight, memory_config=_DRAM)
+        h = mixer_forward_tc(h)  # convlayer channels-last core: [B, T, C] -> [B, T, C]
         if gamma_row is not None:
-            h_tc = ttnn.transpose(h, 1, 2)
-            h_tc = ttnn.mul(h_tc, gamma_row, memory_config=_DRAM)
-            h = ttnn.transpose(h_tc, 1, 2)
-        x = ttnn.add(residual, h, memory_config=_DRAM)
+            h = ttnn.mul(h, gamma_row, memory_config=_DRAM)
+        x_tc = ttnn.add(residual, h, memory_config=_DRAM)
 
-        residual = x
-        h = _conv_rms_norm(x, ffn_norm_weight, ffn_norm_eps)
-        # FFN is applied channel-last: [B, C, T] -> [B, T, C] -> f_f_n -> [B, C, T].
-        h_tc = ttnn.transpose(h, 1, 2)
-        h_tc = ffn_forward(h_tc)
-        h = ttnn.transpose(h_tc, 1, 2)
+        residual = x_tc
+        h = ttnn.rms_norm(x_tc, epsilon=ffn_norm_eps, weight=ffn_norm_weight, memory_config=_DRAM)
+        h = ffn_forward(h)  # f_f_n is channels-last: [B, T, C] -> [B, T, C]
         if ffn_gamma_row is not None:
-            h_tc = ttnn.transpose(h, 1, 2)
-            h_tc = ttnn.mul(h_tc, ffn_gamma_row, memory_config=_DRAM)
-            h = ttnn.transpose(h_tc, 1, 2)
-        x = ttnn.add(residual, h, memory_config=_DRAM)
+            h = ttnn.mul(h, ffn_gamma_row, memory_config=_DRAM)
+        x_tc = ttnn.add(residual, h, memory_config=_DRAM)
 
-        return x
+        return ttnn.transpose(x_tc, 1, 2)  # [B, T, C] -> [B, C, T] (once)
 
     return forward
 
