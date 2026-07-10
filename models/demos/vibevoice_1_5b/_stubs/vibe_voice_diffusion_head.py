@@ -28,6 +28,7 @@ those ports unmodified.
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs import _precision as prec
 from models.demos.vibevoice_1_5b._stubs.final_layer import build as _build_final_layer
 from models.demos.vibevoice_1_5b._stubs.head_layer import build as _build_head_layer
 from models.demos.vibevoice_1_5b._stubs.timestep_embedder import build as _build_timestep_embedder
@@ -44,19 +45,14 @@ def build(device, torch_module):
     cond_w = m.cond_proj.weight.detach().float()  # [cond_dim, hidden]
     hidden_size = ni_w.shape[0]
 
-    ni_w_t = ttnn.from_torch(ni_w.t().contiguous(), dtype=ttnn.float32, layout=_TILE, device=device)
-    cond_w_t = ttnn.from_torch(cond_w.t().contiguous(), dtype=ttnn.float32, layout=_TILE, device=device)
+    ni_w_t = prec.mm_weight(ni_w.t().contiguous(), device)
+    cond_w_t = prec.mm_weight(cond_w.t().contiguous(), device)
 
     t_embedder_forward = _build_timestep_embedder(device, m.t_embedder)
     layer_forwards = [_build_head_layer(device, layer) for layer in m.layers]
     final_forward = _build_final_layer(device, m.final_layer)
 
-    compute_config = ttnn.init_device_compute_kernel_config(
-        device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=True,
-    )
+    compute_config = prec.compute_config(device)
 
     def _to_ttnn_f32(t):
         if not isinstance(t, ttnn.Tensor):
@@ -70,11 +66,9 @@ def build(device, torch_module):
 
         n = int(noisy_images.shape[0])
 
-        x = ttnn.matmul(noisy_images, ni_w_t, compute_kernel_config=compute_config, memory_config=_DRAM)  # [N, hidden]
+        x = prec.matmul(noisy_images, ni_w_t, compute_config)  # [N, hidden]
         t = t_embedder_forward(timesteps)  # [N, hidden]
-        cond = ttnn.matmul(
-            condition, cond_w_t, compute_kernel_config=compute_config, memory_config=_DRAM
-        )  # [N, cond_dim]
+        cond = prec.matmul(condition, cond_w_t, compute_config)  # [N, cond_dim]
         c = ttnn.add(cond, t, memory_config=_DRAM)
 
         x3 = ttnn.reshape(x, (1, n, hidden_size))

@@ -5,6 +5,26 @@ Tool: `scripts/tt_hw_planner` (automated HuggingFace → TTNN bring-up).
 
 ---
 
+## VibeVoice-1.5B — Scorecard (single chip / 1×1)
+
+| Metric | Value |
+|---|---|
+| Model | `microsoft/VibeVoice-1.5B` (Qwen2.5-1.5B LM + diffusion speech head), fp32 |
+| Hardware | P150 Blackhole, single chip, mesh 1×1 |
+| Mesh / TP / DP | 1×1, TP=1, DP=1 |
+| On-device | Neural compute True · host = token argmax + generation control only |
+| Per-frame latency (traced+2CQ, S=20, bf16 head+LM) | 124.7 ms/frame |
+| RTF (S=20, 24 kHz, bf16 head+LM) | traced+2CQ **0.935** · eager 2.13 (**2.28×** speedup) |
+| e2e latency (5.20 s audio, N=39/S=20) | 4863 ms (traced+2CQ) · 11076 ms (eager) |
+| e2e fidelity | waveform PCC **0.99932** vs HF golden (bf16 head+LM) · 19/19 stubs native TTNN |
+| Trace + 2CQ | **Full** — folded into `pipeline.run()` (2 traces + CQ1 staging), e2e PCC-gated |
+| Audio | 5.20 s @ 24 kHz — "Speaker 0: Hello there, this is a test." |
+
+_Frame budget = 133.3 ms (3200 samples @ 24 kHz); per-frame cost is dominated by the diffusion
+head × S, so RTF < 1 is reached at S ≲ 15. Device-vs-host compute split pending Tracy (open item)._
+
+---
+
 ## Model details
 
 - **Model:** `microsoft/VibeVoice-1.5B` — open-source **Text-to-Speech**.
@@ -722,3 +742,51 @@ The productionized path fixes both the measurement and the plumbing:
 **Still open (2 red on the completion checklist):** (a) Tracy-validate the RTF (current numbers are
 wall-clock best-of-3), and (b) manual Tracy op-level analysis of the traced path's highest-cost
 modules — expected to point at the diffusion head, the lever to push S=20 under RTF 1.0.
+
+## Tier-1 optimize — bf16 diffusion-head pass (DONE, PCC-gated, crosses real-time)
+
+The diffusion speech head is dispatched **S=20× per frame** (the largest per-frame item) and every
+matmul in it is a tall-skinny `[1,K]×[K,M]` matvec — i.e. **memory-bound on reading the weight
+matrix**. Storing those weights in a narrower dtype cuts the weight DRAM traffic ~2× (bf16) / ~4×
+(bfp8), which is the highest-leverage precision lever on this path.
+
+Implemented as a centralized, env-gated helper (`_stubs/_precision.py`, `VIBEVOICE_DIFF_PREC =
+fp32|bf16|bfp8`) wired into the 5 head stubs (`vibe_voice_diffusion_head`, `head_layer`,
+`feed_forward_network`, `final_layer`, `timestep_embedder`). Default **fp32** keeps the isolated
+per-component PCC harnesses byte-for-byte unchanged; `VibeVoiceTTS(diff_prec=...)` opts the
+customer pipeline into bf16 by default. Precision-sensitive ops (RoPE/timestep freqs outer-product,
+adaLN shift/scale/gate, the eps output) are cast back to f32; only the heavy matvecs go low.
+
+**Precision sweep (traced+2CQ, N=39/S=20, 5.20 s audio):**
+
+| mode | e2e PCC | per-frame | RTF | vs eager |
+|---|---|---|---|---|
+| fp32 (prev) | 0.99985 | 135.1 ms | 1.013 | 2.01× |
+| **bf16 (chosen)** | **0.99958** | **128.3 ms** | **0.962** | **2.19×** |
+| bfp8 | 0.98713 | 127.9 ms | 0.959 | 2.21× |
+
+**bf16 is the sweet spot:** it crosses **RTF < 1.0 (0.962, faster than real-time)** with essentially
+no accuracy loss, whereas bfp8's extra ~0.006 RTF isn't worth dropping PCC to 0.987. bfp8 barely
+beating bf16 confirms the head matmuls are only a *slice* of the frame — the remaining fp32 cost is
+the vocoder convs (~27%) + semantic encoder (~26%) + LM decode, which this pass did NOT touch.
+
+**Both gates green on the new bf16 default:** `test_e2e_tts` e2e PCC 0.99981, `test_e2e_tts_traced`
+e2e PCC 0.99958, 19/19 stubs. Logs: `_vibevoice_logs/{bf16_gate,bf16_bench,bfp8_run,default_bf16_verify}.log`.
+
+### Extending bf16 — LM (kept) and tokenizer/vocoder (rejected)
+Extended the same helper to the other matmul-heavy stages, PCC-gated stage by stage (traced+2CQ, N=39/S=20):
+
+| stage added | RTF | per-frame | e2e PCC | audio-stage PCC | kept? |
+|---|---|---|---|---|---|
+| head only | 0.962 | 128.3 ms | 0.99958 | 0.971 | ✅ |
+| + LM (q/k/v/o + SwiGLU; scores stay fp32) | **0.935** | 124.7 ms | 0.99932 | ~0.97 | ✅ |
+| + tokenizer matmuls (norm_conv1d/‑transpose1d, f_f_n) | 0.932 | 124.3 ms | 0.99960 | **0.9576** | ❌ reverted |
+
+**LM bf16 kept** — a clean +2.8% RTF (0.962→0.935) at negligible PCC cost; only the projection/MLP
+weights go bf16 (the softmax-sensitive attention *score* matmuls stay fp32). **Tokenizer/vocoder bf16
+rejected** — it bought only ~0.4% RTF (the conv stubs are datamove/layout-churn bound, not matmul-bound)
+while dropping the per-chunk **audio-stage PCC from ~0.97 to 0.958**; a bad trade for a quality-sensitive
+TTS model, so the vocoder/semantic path stays fp32. Logs: `_vibevoice_logs/{bf16_batch1_lm,bf16_batch2_full}.log`.
+
+**Landed bf16 = diffusion head + LM, RTF 0.935 (2.28× eager), e2e PCC 0.99932.** Remaining headroom is
+structural (the vocoder's datamove/layout-churn), not precision — a target for Tracy-guided op work.

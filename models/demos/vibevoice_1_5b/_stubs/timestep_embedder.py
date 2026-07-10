@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs import _precision as prec
 from models.demos.vibevoice_1_5b._stubs._trace_pad import cached_zeros
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -45,16 +46,19 @@ def build(device, torch_module):
     w1 = linear1.weight.detach().float()  # [hidden, freq_dim]
     w2 = linear2.weight.detach().float()  # [hidden, hidden]
 
+    # freqs outer-product stays fp32 (feeds cos/sin — precision sensitive, and it's a tiny [1,half] weight);
+    # only the two MLP projections (w1/w2) take the perf-oriented precision mode.
     freqs_t = ttnn.from_torch(freqs.reshape(1, half).contiguous(), dtype=ttnn.float32, layout=_TILE, device=device)
-    w1_t = ttnn.from_torch(w1.t().contiguous(), dtype=ttnn.float32, layout=_TILE, device=device)
-    w2_t = ttnn.from_torch(w2.t().contiguous(), dtype=ttnn.float32, layout=_TILE, device=device)
+    w1_t = prec.mm_weight(w1.t().contiguous(), device)
+    w2_t = prec.mm_weight(w2.t().contiguous(), device)
 
-    compute_config = ttnn.init_device_compute_kernel_config(
+    freq_config = ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
+    compute_config = prec.compute_config(device)
     _zc: dict = {}  # cached zero-pad buffer (odd freq_dim); trace-capture safe
 
     def forward(t, *args, **kwargs):
@@ -62,7 +66,7 @@ def build(device, torch_module):
             t = ttnn.typecast(t, ttnn.float32)
         n = int(t.shape[0])
         t_col = ttnn.reshape(t, (n, 1))
-        outer = ttnn.matmul(t_col, freqs_t, compute_kernel_config=compute_config, memory_config=_DRAM)  # [N, half]
+        outer = ttnn.matmul(t_col, freqs_t, compute_kernel_config=freq_config, memory_config=_DRAM)  # [N, half]
         cos = ttnn.cos(outer, memory_config=_DRAM)
         sin = ttnn.sin(outer, memory_config=_DRAM)
         emb = ttnn.concat([cos, sin], dim=-1, memory_config=_DRAM)  # [N, freq_dim]
@@ -70,9 +74,9 @@ def build(device, torch_module):
             pad = cached_zeros(_zc, (n, 1), ttnn.float32, _TILE, device)
             emb = ttnn.concat([emb, pad], dim=-1, memory_config=_DRAM)
 
-        h = ttnn.matmul(emb, w1_t, compute_kernel_config=compute_config, memory_config=_DRAM)
+        h = prec.matmul(emb, w1_t, compute_config)
         h = ttnn.silu(h, memory_config=_DRAM)
-        h = ttnn.matmul(h, w2_t, compute_kernel_config=compute_config, memory_config=_DRAM)
+        h = prec.matmul(h, w2_t, compute_config)
         return h
 
     return forward

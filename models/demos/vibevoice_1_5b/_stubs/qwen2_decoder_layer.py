@@ -34,6 +34,7 @@ o_proj (no bias). `mlp` is the same SwiGLU FFN as `_stubs/feed_forward_network.p
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs import _precision as prec
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -55,9 +56,11 @@ def build(device, torch_module):
     post_ln_eps = float(m.post_attention_layernorm.variance_epsilon)
 
     def _mm_weight(w):
-        return ttnn.from_torch(
-            w.detach().float().t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
-        )
+        # Projection / MLP weights are stored in the perf precision (bf16 default): these matmuls
+        # dominate LM cost and are memory-bound at decode (T=1), so bf16 weights ~halve their DRAM
+        # traffic. Activations stay f32 (cast in/out around each matmul), and the attention SCORE
+        # matmuls (q@kᵀ, attn@v — no stored weight, softmax-sensitive) stay full fp32 below.
+        return prec.mm_weight(w.detach().float().t().contiguous(), device)
 
     def _row(t_1d):
         return ttnn.from_torch(
@@ -82,6 +85,8 @@ def build(device, torch_module):
     up_w = _mm_weight(mlp.up_proj.weight)
     down_w = _mm_weight(mlp.down_proj.weight)
 
+    # weight matmuls follow the perf precision; the attention score matmuls stay full fp32.
+    mm_config = prec.compute_config(device)
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -101,7 +106,9 @@ def build(device, torch_module):
         return ttnn.rms_norm(x, epsilon=eps, weight=weight_row, memory_config=_DRAM)
 
     def _linear(x, w, b):
-        y = ttnn.matmul(x, w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        y = prec.matmul(x, w, mm_config)  # bf16 matmul (weight bf16, activation cast to bf16)
+        if y.get_dtype() != ttnn.float32:
+            y = ttnn.typecast(y, ttnn.float32)  # back to f32 for RoPE / norms / softmax downstream
         if b is not None:
             y = ttnn.add(y, b, memory_config=_DRAM)
         return y
@@ -140,12 +147,11 @@ def build(device, torch_module):
         return ttnn.reshape(x, (B, num_kv_heads * n_rep, T, head_dim))
 
     def _swiglu_mlp(x):
-        gate = ttnn.silu(
-            ttnn.matmul(x, gate_w, compute_kernel_config=compute_config, memory_config=_DRAM), memory_config=_DRAM
-        )
-        up = ttnn.matmul(x, up_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        gate = ttnn.silu(prec.matmul(x, gate_w, mm_config), memory_config=_DRAM)
+        up = prec.matmul(x, up_w, mm_config)
         h = ttnn.mul(gate, up, memory_config=_DRAM)
-        return ttnn.matmul(h, down_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        out = prec.matmul(h, down_w, mm_config)
+        return ttnn.typecast(out, ttnn.float32) if out.get_dtype() != ttnn.float32 else out
 
     def forward(
         hidden_states,

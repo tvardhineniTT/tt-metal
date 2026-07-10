@@ -18,6 +18,7 @@ AdaLN-modulated output projection of the diffusion head:
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs import _precision as prec
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -31,15 +32,10 @@ def build(device, torch_module):
     adaln_w = m.adaLN_modulation[1].weight.detach().float()  # [2*hidden, cond]
     hidden_size = linear_w.shape[1]
 
-    linear_w_t = ttnn.from_torch(linear_w.t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    adaln_w_t = ttnn.from_torch(adaln_w.t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    linear_w_t = prec.mm_weight(linear_w.t().contiguous(), device)
+    adaln_w_t = prec.mm_weight(adaln_w.t().contiguous(), device)
 
-    compute_config = ttnn.init_device_compute_kernel_config(
-        device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=True,
-    )
+    compute_config = prec.compute_config(device)
 
     def _to_ttnn_f32(t):
         if not isinstance(t, ttnn.Tensor):
@@ -51,7 +47,9 @@ def build(device, torch_module):
         c = _to_ttnn_f32(c)
 
         c_act = ttnn.silu(c, memory_config=_DRAM)
-        ada = ttnn.matmul(c_act, adaln_w_t, compute_kernel_config=compute_config, memory_config=_DRAM)
+        ada = prec.matmul(c_act, adaln_w_t, compute_config)
+        if ada.get_dtype() != ttnn.float32:
+            ada = ttnn.typecast(ada, ttnn.float32)
         shift = ttnn.slice(ada, [0, 0, 0], [ada.shape[0], ada.shape[1], hidden_size])
         scale = ttnn.slice(ada, [0, 0, hidden_size], [ada.shape[0], ada.shape[1], 2 * hidden_size])
 
@@ -63,7 +61,8 @@ def build(device, torch_module):
         one_plus_scale = ttnn.add(scale, 1.0, memory_config=_DRAM)
         modulated = ttnn.add(ttnn.mul(x_norm, one_plus_scale, memory_config=_DRAM), shift, memory_config=_DRAM)
 
-        return ttnn.matmul(modulated, linear_w_t, compute_kernel_config=compute_config, memory_config=_DRAM)
+        out = prec.matmul(modulated, linear_w_t, compute_config)
+        return ttnn.typecast(out, ttnn.float32) if out.get_dtype() != ttnn.float32 else out
 
     return forward
 

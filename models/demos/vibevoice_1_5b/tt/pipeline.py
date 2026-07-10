@@ -163,11 +163,19 @@ class VibeVoiceTTS:
     """Resident VibeVoice TTS pipeline: builds the 19 graduated stubs on device once,
     then runs the chained text->speech forward. Shared by demo/ and tests/e2e/."""
 
-    def __init__(self, device, model, N=6, S=5, use_trace=False, two_cq=False):
+    def __init__(self, device, model, N=6, S=5, use_trace=False, two_cq=False, diff_prec="bf16"):
         self.device = device
         self.model = model
         self.N = N
         self.S = S
+        # Diffusion-head matmul precision (fp32 | bf16 | bfp8). Default bf16: the head is dispatched
+        # S× per frame and every matmul is a memory-bound [1,K]x[K,M] matvec, so bf16 weights halve
+        # the weight DRAM traffic and push RTF < 1.0 at essentially no accuracy cost (e2e PCC 0.9996
+        # vs 0.99985 fp32). Set BEFORE building the stubs (the _precision helper reads it at build).
+        # The isolated per-component PCC harnesses don't go through this class, so they stay fp32.
+        import os as _os
+
+        _os.environ["VIBEVOICE_DIFF_PREC"] = str(diff_prec)
         # Trace+2CQ generation path (opt-in). `use_trace` replays the per-frame loop from captured
         # traces (see _run_traced); `two_cq` additionally streams the per-frame input staging on
         # command-queue 1 overlapping compute on cq0. Both require the device to have been opened
@@ -584,7 +592,18 @@ class VibeVoiceTTS:
 
 # ── module-level driver used by demo/ and tests/e2e/ ────────────────────────────
 def run_tts(
-    device, model, processor, inputs=None, text=None, N=6, S=5, golden=None, verbose=True, use_trace=False, two_cq=False
+    device,
+    model,
+    processor,
+    inputs=None,
+    text=None,
+    N=6,
+    S=5,
+    golden=None,
+    verbose=True,
+    use_trace=False,
+    two_cq=False,
+    diff_prec="bf16",
 ):
     """Build the pipeline, run the chained forward, and (if `golden` given) compute PCC
     vs the HF golden. Returns a results dict. Callers print `e2e PCC=<val>`.
@@ -601,7 +620,7 @@ def run_tts(
         inputs = dict(inputs)
         inputs["noises"] = R.make_noises(N + 2, int(model.config.acoustic_vae_dim))
 
-    pipe = VibeVoiceTTS(device, model, N=N, S=S, use_trace=use_trace, two_cq=two_cq)
+    pipe = VibeVoiceTTS(device, model, N=N, S=S, use_trace=use_trace, two_cq=two_cq, diff_prec=diff_prec)
     res = pipe.run(inputs, processor.tokenizer, collect=(golden is not None) and not use_trace)
     res["inputs"] = inputs
 

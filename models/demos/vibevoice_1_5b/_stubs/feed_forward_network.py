@@ -16,6 +16,7 @@ SwiGLU FFN (no biases):
 from __future__ import annotations
 
 import ttnn
+from models.demos.vibevoice_1_5b._stubs import _precision as prec
 
 _DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -27,25 +28,18 @@ def build(device, torch_module):
     up_w = m.up_proj.weight.detach().float()  # [ffn_dim, dim]
     down_w = m.down_proj.weight.detach().float()  # [dim, ffn_dim]
 
-    gate_proj_w = ttnn.from_torch(gate_w.t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    up_proj_w = ttnn.from_torch(up_w.t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    down_proj_w = ttnn.from_torch(down_w.t().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    gate_proj_w = prec.mm_weight(gate_w.t().contiguous(), device)
+    up_proj_w = prec.mm_weight(up_w.t().contiguous(), device)
+    down_proj_w = prec.mm_weight(down_w.t().contiguous(), device)
 
-    compute_config = ttnn.init_device_compute_kernel_config(
-        device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=True,
-    )
+    compute_config = prec.compute_config(device)
 
     def forward(x, *args, **kwargs):
-        if x.get_dtype() != ttnn.float32:
-            x = ttnn.typecast(x, ttnn.float32)
-        gate = ttnn.matmul(x, gate_proj_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        gate = prec.matmul(x, gate_proj_w, compute_config)
         gate = ttnn.silu(gate, memory_config=_DRAM)
-        up = ttnn.matmul(x, up_proj_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        up = prec.matmul(x, up_proj_w, compute_config)
         h = ttnn.mul(gate, up, memory_config=_DRAM)
-        return ttnn.matmul(h, down_proj_w, compute_kernel_config=compute_config, memory_config=_DRAM)
+        return prec.matmul(h, down_proj_w, compute_config)
 
     return forward
 
