@@ -1,0 +1,192 @@
+{
+  "new_model_id": "Qwen/Qwen2-VL-7B-Instruct",
+  "new_model_type": "qwen2_vl",
+  "sibling_hf_id": "Qwen/Qwen2-VL-7B-Instruct",
+  "sibling_model_type": "qwen2_vl",
+  "backend": {
+    "name": "Qwen2-VL (native VLM)",
+    "demo_path": "models/demos/qwen2_vl/demo"
+  },
+  "counts": {
+    "REUSE": 6,
+    "ADAPT": 0,
+    "NEW": 7
+  },
+  "common_reuse": [
+    {
+      "purpose": "LayerNorm / RMSNorm",
+      "path": "models/common/rmsnorm.py"
+    },
+    {
+      "purpose": "LightweightModule base",
+      "path": "models/common/lightweightmodule.py"
+    },
+    {
+      "purpose": "Tensor helpers",
+      "path": "models/common/tensor_utils.py"
+    },
+    {
+      "purpose": "Generic utility funcs",
+      "path": "models/common/utility_functions.py"
+    }
+  ],
+  "components": [
+    {
+      "name": "qwen2_v_l_text_model",
+      "kind": "Qwen2VLTextModel",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=1 leaves=283 sample_paths=['language_model']",
+      "submodule_path": "language_model",
+      "class_name": "Qwen2VLTextModel"
+    },
+    {
+      "name": "qwen2_v_l_decoder_layer",
+      "kind": "Qwen2VLDecoderLayer",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=28 leaves=280 sample_paths=['language_model.layers.0', 'language_model.layers.1']",
+      "submodule_path": "language_model.layers.0",
+      "class_name": "Qwen2VLDecoderLayer"
+    },
+    {
+      "name": "qwen2_vision_transformer_pretrained_model",
+      "kind": "Qwen2VisionTransformerPretrainedModel",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=1 leaves=230 sample_paths=['visual']",
+      "submodule_path": "visual",
+      "class_name": "Qwen2VisionTransformerPretrainedModel"
+    },
+    {
+      "name": "qwen2_v_l_vision_block",
+      "kind": "Qwen2VLVisionBlock",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=32 leaves=224 sample_paths=['visual.blocks.0', 'visual.blocks.1']",
+      "submodule_path": "visual.blocks.0",
+      "class_name": "Qwen2VLVisionBlock"
+    },
+    {
+      "name": "qwen2_m_l_p",
+      "kind": "Qwen2MLP",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/tt_transformers/tt/mlp.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: swiglu_mlp -> models/tt_transformers/tt/mlp.py::MLP (REUSE). derived from compatibility.py BUILDING_BLOCKS 'SwiGLU MLP'. hidden_act dispatched via activation_map; supports silu/gelu/relu/quick_gelu/gelu_pytorch_tanh. | module-tree: occ=28 leaves=112 sample_paths=['language_model.layers.0.mlp', 'language_model.layers.1.mlp']",
+      "submodule_path": "language_model.layers.0.mlp",
+      "class_name": "Qwen2MLP"
+    },
+    {
+      "name": "qwen2_v_l_attention",
+      "kind": "Qwen2VLAttention",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/tt_transformers/tt/attention.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: gqa_attention -> models/tt_transformers/tt/attention.py::Attention (REUSE). derived from compatibility.py BUILDING_BLOCKS 'GQA attention'. Requires num_attention_heads % num_key_value_heads == 0. | module-tree: occ=28 leaves=112 sample_paths=['language_model.layers.0.self_attn', 'language_model.layers.1.self_attn']",
+      "submodule_path": "language_model.layers.0.self_attn",
+      "class_name": "Qwen2VLAttention"
+    },
+    {
+      "name": "vision_mlp",
+      "kind": "VisionMlp",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=32 leaves=96 sample_paths=['visual.blocks.0.mlp', 'visual.blocks.1.mlp']",
+      "submodule_path": "visual.blocks.0.mlp",
+      "class_name": "VisionMlp"
+    },
+    {
+      "name": "vision_attention",
+      "kind": "VisionAttention",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/tt_transformers/tt/attention.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: gqa_attention -> models/tt_transformers/tt/attention.py::Attention (REUSE). derived from compatibility.py BUILDING_BLOCKS 'GQA attention'. Requires num_attention_heads % num_key_value_heads == 0. | module-tree: occ=32 leaves=64 sample_paths=['visual.blocks.0.attn', 'visual.blocks.1.attn']",
+      "submodule_path": "visual.blocks.0.attn",
+      "class_name": "VisionAttention"
+    },
+    {
+      "name": "qwen2_v_l_r_m_s_norm",
+      "kind": "Qwen2VLRMSNorm",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/common/rmsnorm.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: rmsnorm_text -> models/common/rmsnorm.py::RMSNorm (REUSE). derived from compatibility.py BUILDING_BLOCKS 'RMSNorm (text)'. ttnn.rms_norm requires TILE layout; distributed RMSNorm handles multi-chip. | module-tree: occ=57 leaves=57 sample_paths=['language_model.layers.0.input_layernorm', 'language_model.layers.0.post_attention_layernorm']",
+      "submodule_path": "language_model.layers.0.input_layernorm",
+      "class_name": "Qwen2VLRMSNorm"
+    },
+    {
+      "name": "patch_merger",
+      "kind": "PatchMerger",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=1 leaves=4 sample_paths=['visual.merger']",
+      "submodule_path": "visual.merger",
+      "class_name": "PatchMerger"
+    },
+    {
+      "name": "patch_embed",
+      "kind": "PatchEmbed",
+      "status": "NEW",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": null,
+      "hf_reference": "transformers/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py",
+      "notes": "module-tree: occ=1 leaves=1 sample_paths=['visual.patch_embed']",
+      "submodule_path": "visual.patch_embed",
+      "class_name": "PatchEmbed"
+    },
+    {
+      "name": "qwen2_v_l_rotary_embedding",
+      "kind": "Qwen2VLRotaryEmbedding",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/tt_transformers/tt/rope.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: standard_rope -> models/tt_transformers/tt/rope.py::RotaryEmbedding (REUSE). derived from compatibility.py BUILDING_BLOCKS 'Standard RoPE'. | module-tree: occ=1 leaves=1 sample_paths=['language_model.rotary_emb']",
+      "submodule_path": "language_model.rotary_emb",
+      "class_name": "Qwen2VLRotaryEmbedding"
+    },
+    {
+      "name": "vision_rotary_embedding",
+      "kind": "VisionRotaryEmbedding",
+      "status": "REUSE",
+      "new_shape": {},
+      "sibling_shape": {},
+      "tt_reuse_target": "models/tt_transformers/tt/rope.py",
+      "hf_reference": null,
+      "notes": "reuse_registry: standard_rope -> models/tt_transformers/tt/rope.py::RotaryEmbedding (REUSE). derived from compatibility.py BUILDING_BLOCKS 'Standard RoPE'. | module-tree: occ=1 leaves=1 sample_paths=['visual.rotary_pos_emb']",
+      "submodule_path": "visual.rotary_pos_emb",
+      "class_name": "VisionRotaryEmbedding"
+    }
+  ],
+  "notes": []
+}

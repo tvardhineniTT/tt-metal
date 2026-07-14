@@ -452,12 +452,15 @@ BUILDING_BLOCKS: List[BuildingBlock] = [
         name="mRoPE",
         description="Multimodal RoPE used by some VL models",
         needed_when=lambda c: _rope_scaling_type(c) == "mrope",
-        tt_path=None,
-        status_when_needed=Status.MISSING,
-        effort_when_needed=Effort.HEAVY,
+        tt_path="models/demos/qwen25_vl/tt/rope.py",
+        status_when_needed=Status.PARTIAL,
+        effort_when_needed=Effort.LIGHT,
         notes=(
-            "Code path currently warns and drops the scaling - inference "
-            "may diverge from HF reference. Needs a real kernel."
+            "Implemented in the qwen25_vl demo: host precompute in "
+            "tt/common.py::multimodal_rope_from_hf plus tt/rope.py RotarySetup "
+            "(decode). Not yet lifted into the shared tt_transformers library, "
+            "so PARTIAL -- reusable across the Qwen2-VL / Qwen2.5-VL family "
+            "(same rope_scaling.mrope_section scheme)."
         ),
     ),
     BuildingBlock(

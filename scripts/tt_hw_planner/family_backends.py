@@ -267,6 +267,18 @@ _BACKENDS: List[FamilyBackend] = [
         smoke_test_entry=None,
         use_module_tree=True,
     ),
+    FamilyBackend(
+        category="VLM",
+        name="Qwen2-VL (native VLM)",
+        demo_path="models/demos/qwen2_vl/demo",
+        routing_mode="template",
+        canonical_hf_id="Qwen/Qwen2-VL-7B-Instruct",
+        notes="Qwen2-VL is a native vision-language model combining a Qwen2-based causal LM decoder (Qwen2VLDecoderLayer, Qwen2MLP, Qwen2VLAttention with M-RoPE) with a dedicated ViT-style vision transformer encoder (Qwen2VisionTransformerPretrainedModel, VisionAttention, VisionRotaryEmbedding, PatchEmbed, PatchMerger) for image-text-to-text generation; architecture is distinct from tt_transformers generic multimodal backends (gemma3) and requires its own module-tree scaffold.",
+        model_type_keys=["qwen2_vl"],
+        pipeline_tags=["image-text-to-text"],
+        smoke_test_entry=None,
+        use_module_tree=True,
+    ),
 ]
 
 

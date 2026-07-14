@@ -1,0 +1,86 @@
+{
+  "model_id": "Qwen/Qwen2-VL-7B-Instruct",
+  "model_type": "qwen2_vl",
+  "hf_architecture": "Qwen2VLForConditionalGeneration",
+  "is_encoder_decoder": false,
+  "task_summary": "Vision-Language Model (image-text-to-text). A single GENERATIVE task head: given an image + text prompt (built by the HF Qwen2VLProcessor), autoregressively generate response text. Golden = model.generate().",
+  "pipeline_stages": ["prefill", "decode"],
+  "task_heads": [
+    {
+      "call_id": 1,
+      "name": "image_text_to_text",
+      "hf_head": "Qwen2VLForConditionalGeneration (GenerationMixin.generate, greedy/argmax)",
+      "input": "HF Qwen2VLProcessor(images=<image>, text=<chat-templated prompt>) -> {input_ids, attention_mask, pixel_values, image_grid_thw}",
+      "output": "generated token ids (first N new tokens) + per-step next-token logits; decoded to text for behavioral proof",
+      "reference_chain": [
+        "image_embeds = model.model.get_image_features(pixel_values, image_grid_thw).pooler_output  (== visual merger output, dim=hidden_size 3584)",
+        "inputs_embeds = embed_tokens(input_ids); masked_scatter image_embeds at image_token_id (151655) positions",
+        "position_ids (3,B,S) = model.model.get_rope_index(input_ids, image_grid_thw, attention_mask)  [mrope index math]",
+        "hidden = language_model(inputs_embeds, position_ids, causal) -> last_hidden_state",
+        "logits = lm_head(hidden[:, -1]); next_token = argmax; append; repeat for N steps (recompute over growing prefix, greedy == KV-cache numerically)"
+      ],
+      "pass_criteria": {
+        "gate1_native": "every routed graduated stub runs real ttnn ops (no torch host-compute fallback in the hot path)",
+        "gate2_all_invoked": "all 7 graduated stubs invoked inside the real forward path feeding the final output",
+        "gate3_pcc": ">= 0.95 : e2e PCC of TT stacked next-token logits vs HF stacked next-token logits over the same N steps AND generated token id sequence matches HF"
+      }
+    }
+  ],
+  "graduated_stubs": {
+    "note": "All 7 NEW graduated stubs must be invoked. REUSE entries (qwen2_m_l_p, qwen2_v_l_attention, vision_attention, qwen2_v_l_r_m_s_norm, qwen2_v_l_rotary_embedding, vision_rotary_embedding) are NOT graduated work products and are implemented inline inside the graduated stubs; they are not separately gated.",
+    "patch_embed": {
+      "file": "_stubs/patch_embed.py",
+      "role": "vision: flattened-patch conv3d-as-matmul projection (pixel patches -> embed_dim 1280)",
+      "invoked_via": "qwen2_vision_transformer_pretrained_model (first op)"
+    },
+    "vision_mlp": {
+      "file": "_stubs/vision_mlp.py",
+      "role": "vision block MLP: fc2(quick_gelu(fc1(x)))",
+      "invoked_via": "qwen2_v_l_vision_block (WIRING FIX: block delegates its MLP sub-computation to this stub so it is in the real forward path; math identical, float32)"
+    },
+    "qwen2_v_l_vision_block": {
+      "file": "_stubs/qwen2_v_l_vision_block.py",
+      "role": "one of 32 vision transformer blocks (LayerNorm + windowed attention + vision_mlp), float32",
+      "invoked_via": "qwen2_vision_transformer_pretrained_model (x32)"
+    },
+    "patch_merger": {
+      "file": "_stubs/patch_merger.py",
+      "role": "vision: LayerNorm + MLP that merges 2x2 spatial patches -> hidden_size 3584 (the image_embeds fed to the LM)",
+      "invoked_via": "qwen2_vision_transformer_pretrained_model (final op; WIRING FIX: transformer returns the merged/pooler output because that is what the VLM consumes as image_embeds)"
+    },
+    "qwen2_vision_transformer_pretrained_model": {
+      "file": "_stubs/qwen2_vision_transformer_pretrained_model.py",
+      "role": "top-level vision tower: patch_embed -> 32x vision_block -> patch_merger -> image_embeds",
+      "invoked_via": "pipeline stage 1 (vision encode), once per image"
+    },
+    "qwen2_v_l_decoder_layer": {
+      "file": "_stubs/qwen2_v_l_decoder_layer.py",
+      "role": "one of 28 text decoder layers (RMSNorm + GQA + mrope + SwiGLU MLP), bf16",
+      "invoked_via": "qwen2_v_l_text_model (x28)"
+    },
+    "qwen2_v_l_text_model": {
+      "file": "_stubs/qwen2_v_l_text_model.py",
+      "role": "top-level text model: (inputs_embeds) -> 28x decoder_layer -> final RMSNorm -> last_hidden_state",
+      "invoked_via": "pipeline stage 2/decode (WIRING FIX: extended to accept inputs_embeds so scattered image+text embeddings drive it)"
+    }
+  },
+  "wiring_edits": [
+    "qwen2_v_l_vision_block.py: replace inline fc1/quick_gelu/fc2 with a call to the vision_mlp stub built from block.mlp (identical math, keeps vision_mlp in the real path).",
+    "qwen2_vision_transformer_pretrained_model.py: return the merger (pooled) output — the real image_embeds the VLM injects — instead of the pre-merge hidden_states.",
+    "qwen2_v_l_text_model.py: accept an optional inputs_embeds (skip token embedding when provided) and honor an explicit 3D position_ids, so the pipeline can scatter vision embeds and pass mrope positions."
+  ],
+  "validation_metric": "PCC (models.common.utility_functions.comp_pcc) of TT next-token logits vs HF next-token logits, computed per-step and over the full [N, vocab] stack; plus exact-match of the generated token-id sequence. Print `e2e PCC={value}` before the assert on every run.",
+  "behavioral_proof": "Decode the TT-generated token ids with the processor/tokenizer and print the answer text for the image+prompt; it must be a coherent response matching HF generate() text.",
+  "generation_horizon_N": 24,
+  "self_validation_plan": {
+    "gate1": "Assert each graduated stub module object is the real _stubs build() forward and grep the pipeline hot path for forbidden torch host-compute ops; confirm ttnn ops execute on device.",
+    "gate2": "Instrument the pipeline with an invocation counter/registry; assert all 7 graduated stub names fired during a real run (not a coverage sweep).",
+    "gate3": "Cap HF generate() and the TT decode loop to the same N=24; assert token-id sequences match and e2e logits PCC >= 0.95."
+  },
+  "structure": {
+    "tt/pipeline.py": "ONE shared chained forward (build_pipeline factory + run/generate + per-stage trace hooks + selftests) imported by both demo and test",
+    "demo/demo_image_text_to_text.py": "runnable demo: real image+prompt -> TT pipeline -> printed answer text (argparse + __main__)",
+    "tests/e2e/test_e2e_image_text_to_text.py": "e2e gate: real input -> chained stubs -> asserts Gate1/2/3 vs HF golden",
+    "README.md": "what Call 1 does, how to run, PCC numbers"
+  }
+}
